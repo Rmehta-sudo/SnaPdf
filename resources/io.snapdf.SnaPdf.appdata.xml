@@ -28,6 +28,17 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.4.8" date="2026-12-06">
+      <description>
+        <p>Tab groups: gather tabs into named, coloured groups and show or hide each group, with as
+        many groups active as you like.</p>
+        <p>A redesigned interface: the Inter font, a new icon set, a dark theme modelled on Edge and a
+        light theme modelled on Firefox's PDF viewer, and a cleaner toolbar.</p>
+        <p>Search centres the clicked match on screen, highlights each occurrence separately, and
+        refreshes current-file results when you switch tabs. The project tree reads as a proper
+        nested tree.</p>
+      </description>
+    </release>
     <release version="0.4.7" date="2026-11-07">
       <description>
         <p>New light theme with soft blue-grey surfaces, now the default. Choose Light, Dark, or

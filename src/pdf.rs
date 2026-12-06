@@ -6,6 +6,35 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+/// The words around one match, so each result shows its own context.
+pub fn match_excerpt(text: &str, start: usize, length: usize) -> String {
+    let floor = |mut index: usize| {
+        while index > 0 && !text.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    };
+    let ceil = |mut index: usize| {
+        while index < text.len() && !text.is_char_boundary(index) {
+            index += 1;
+        }
+        index
+    };
+    let begin = floor(start.saturating_sub(48));
+    let end = ceil((start + length + 72).min(text.len()));
+    let mut excerpt = text[begin..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if begin > 0 {
+        excerpt.insert_str(0, "… ");
+    }
+    if end < text.len() {
+        excerpt.push_str(" …");
+    }
+    excerpt
+}
+
 /// Width of the quick first pass drawn before a page's sharp render, so a
 /// page never sits blank while a large render is still queued.
 pub const PREVIEW_RENDER_WIDTH: u16 = 480;
@@ -907,18 +936,17 @@ fn worker_loop(
                         };
                         let original = text.all();
                         let lower = original.to_lowercase();
-                        let excerpt = original
-                            .lines()
-                            .find(|line| line.to_lowercase().contains(&needle))
-                            .unwrap_or(&original)
-                            .split_whitespace()
-                            .take(22)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        for _ in lower.match_indices(&needle) {
+                        // Lowercasing can change byte lengths for some scripts;
+                        // excerpts then come from the lowercased text.
+                        let source = if lower.len() == original.len() {
+                            original.as_str()
+                        } else {
+                            lower.as_str()
+                        };
+                        for (start, _) in lower.match_indices(&needle) {
                             matches.push(PdfSearchMatch {
                                 page_index,
-                                excerpt: excerpt.clone(),
+                                excerpt: match_excerpt(source, start, needle.len()),
                             });
                             if matches.len() >= 500 {
                                 break;
@@ -1113,6 +1141,18 @@ mod tests {
                 _ => (usize::MAX, 0),
             })
             .collect()
+    }
+
+    #[test]
+    fn each_match_gets_its_own_excerpt() {
+        let filler = "lorem ipsum dolor sit amet ".repeat(12);
+        let text = format!("alpha beta gamma. {filler} later gamma appears again near the end.");
+        let text = text.as_str();
+        let first = super::match_excerpt(text, text.find("gamma").unwrap(), 5);
+        let second = super::match_excerpt(text, text.rfind("gamma").unwrap(), 5);
+        assert!(first.starts_with("alpha"));
+        assert!(second.contains("appears again"));
+        assert_ne!(first, second);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::chat::{
 use crate::instance::{self, LaunchTarget};
 use crate::model::{
     Annotation, AnnotationKind, AppState, DEFAULT_CHROME_SCALE_RATIO, DEFAULT_SIDEBAR_SCALE_RATIO,
-    DEFAULT_UI_SCALE, PathBarStyle, RecentDocument, SidebarFileIcons, StudyChatSession,
+    DEFAULT_UI_SCALE, PathBarStyle, RecentDocument, SidebarFileIcons, StudyChatSession, TabGroup,
     ThemeChoice, is_discoverable_pdf, is_pdf,
 };
 use crate::ocr::{OcrCommand, OcrEvent, OcrWorker};
@@ -483,7 +483,117 @@ fn install_unicode_fallback_fonts(ctx: &egui::Context) {
                 .push(name.to_owned());
         }
     }
+    // Inter is the interface font: crisper and more even than egui's default
+    // Ubuntu Light. SemiBold is a named family for titles and labels.
+    fonts.font_data.insert(
+        "SnaPdf-Inter".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../resources/fonts/Inter-Regular.otf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "SnaPdf-InterSemiBold".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../resources/fonts/Inter-SemiBold.otf"
+        ))),
+    );
+    let fallbacks = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    fonts
+        .families
+        .get_mut(&egui::FontFamily::Proportional)
+        .expect("egui default font family")
+        .insert(0, "SnaPdf-Inter".to_owned());
+    let mut semibold = vec!["SnaPdf-InterSemiBold".to_owned()];
+    semibold.extend(fallbacks);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(SEMIBOLD.into()), semibold);
+    // Phosphor: the interface icon set, drawn as glyphs.
+    fonts.font_data.insert(
+        "SnaPdf-Phosphor".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../resources/fonts/Phosphor-Light.ttf"
+        ))),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(ICONS.into()),
+        vec!["SnaPdf-Phosphor".to_owned()],
+    );
     ctx.set_fonts(fonts);
+    SEMIBOLD_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Set once the SemiBold family is registered; egui panics on an unknown
+/// family, which headless test contexts would otherwise hit.
+static SEMIBOLD_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const SEMIBOLD: &str = "semibold";
+const ICONS: &str = "icons";
+
+/// Draw one Phosphor icon glyph centred on `center`.
+fn paint_icon_glyph(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    glyph: &str,
+    size: f32,
+    color: Color32,
+) {
+    let font = if SEMIBOLD_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        FontId::new(size, egui::FontFamily::Name(ICONS.into()))
+    } else {
+        FontId::proportional(size)
+    };
+    painter.text(center, Align2::CENTER_CENTER, glyph, font, color);
+}
+
+/// Phosphor code points used by the interface (shared by every weight).
+mod icon {
+    pub const HIGHLIGHTER: &str = "\u{EC76}";
+    pub const PEN_NIB: &str = "\u{E3AC}";
+    pub const PENCIL_SIMPLE: &str = "\u{E3B4}";
+    pub const ERASER: &str = "\u{E21E}";
+    pub const CHAT_TEXT: &str = "\u{E17A}";
+    pub const SCAN: &str = "\u{EBB6}";
+    pub const FUNCTION: &str = "\u{EBE4}";
+    pub const UNDO: &str = "\u{E08A}";
+    pub const REDO: &str = "\u{E08C}";
+    pub const PRINTER: &str = "\u{E3DC}";
+    pub const DOWNLOAD: &str = "\u{E20C}";
+    pub const FLOPPY_DISK: &str = "\u{E248}";
+    pub const FOLDER: &str = "\u{E25A}";
+    pub const GEAR: &str = "\u{E272}";
+    pub const PAPERCLIP: &str = "\u{E39A}";
+    pub const SELECTION: &str = "\u{E69A}";
+    pub const SEND: &str = "\u{E396}";
+    pub const NOTE_PENCIL: &str = "\u{E34C}";
+    pub const TRASH: &str = "\u{E4A6}";
+    pub const CHECK: &str = "\u{E182}";
+    pub const COPY: &str = "\u{E1CA}";
+    pub const X: &str = "\u{E4F6}";
+    pub const SIDEBAR: &str = "\u{EC24}";
+    pub const SEARCH: &str = "\u{E30C}";
+    pub const CHAT: &str = "\u{E16C}";
+    pub const DOTS: &str = "\u{E1FE}";
+    pub const PLUS: &str = "\u{E3D4}";
+    pub const MINUS: &str = "\u{E32A}";
+    pub const CARET_UP: &str = "\u{E13C}";
+    pub const CARET_DOWN: &str = "\u{E136}";
+    pub const LIST: &str = "\u{E2F2}";
+    pub const FILE_PDF: &str = "\u{E702}";
+    pub const RECENT: &str = "\u{E1A0}";
+}
+
+/// Inter SemiBold at `size`, for titles, active tabs and chip labels.
+fn semibold(size: f32) -> FontId {
+    if SEMIBOLD_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        FontId::new(size, egui::FontFamily::Name(SEMIBOLD.into()))
+    } else {
+        FontId::proportional(size)
+    }
 }
 
 /// Winit does not currently expose native touchpad pinch events on Linux
@@ -632,6 +742,12 @@ pub struct SnaPdfApp {
     browser_scan: Option<Receiver<BrowserScanResult>>,
     pinned_comment: Option<u64>,
     show_view_settings: bool,
+    /// The search match being shown: its page and its occurrence on that page.
+    search_focus: Option<(usize, usize)>,
+    /// Scroll the focused match to the centre once its page's text is known.
+    search_scroll_pending: bool,
+    /// Group being named: id, edit buffer, whether to focus the field.
+    group_rename: Option<(u64, String, bool)>,
     settings_page: SettingsPage,
     /// Passwords for encrypted PDFs, kept only for this session.
     document_passwords: HashMap<PathBuf, String>,
@@ -784,6 +900,9 @@ impl SnaPdfApp {
             browser_scan: None,
             pinned_comment: None,
             show_view_settings: false,
+            search_focus: None,
+            search_scroll_pending: false,
+            group_rename: None,
             settings_page: SettingsPage::General,
             document_passwords: HashMap::new(),
             pending_print: None,
@@ -905,8 +1024,7 @@ impl SnaPdfApp {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!("SnaPdf {}", update::CURRENT_VERSION))
-                            .size(15.0)
-                            .strong()
+                            .font(semibold(15.0))
                             .color(theme::ui_rgb(236, 236, 236)),
                     );
                     ui.horizontal(|ui| {
@@ -927,7 +1045,8 @@ impl SnaPdfApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Update and restart").color(theme::ON_ACCENT),
+                                        RichText::new("Update and restart")
+                                            .color(theme::on_accent()),
                                     )
                                     .fill(settings_accent()),
                                 )
@@ -1110,6 +1229,12 @@ impl SnaPdfApp {
             self.status = "SnaPdf can only open PDF files.".to_owned();
             return;
         }
+        // Opening a tab from a hidden group (sidebar, recents) shows that group.
+        for group in &mut self.state.tab_groups {
+            if group.members.contains(&path) {
+                group.active = true;
+            }
+        }
 
         if let Some(current) = self.current_path.as_ref() {
             self.state
@@ -1163,6 +1288,102 @@ impl SnaPdfApp {
             generation: self.generation,
             password,
         });
+        // A search in progress follows the tab: the new document becomes the
+        // "current file" and gets its own per-occurrence results.
+        self.search_focus = None;
+        if self.show_search && !self.search_query.trim().is_empty() {
+            self.search_request_id = self.search_request_id.wrapping_add(1);
+            let _ = self.worker.commands.send(RenderCommand::Search {
+                query: self.search_query.clone(),
+                generation: self.generation,
+                request_id: self.search_request_id,
+            });
+        }
+    }
+
+    fn apply_tab_group_action(&mut self, action: TabGroupAction) {
+        match action {
+            TabGroupAction::NewGroup(path) => {
+                let id = self.state.create_tab_group(&path);
+                let name = self
+                    .state
+                    .tab_groups
+                    .iter()
+                    .find(|group| group.id == id)
+                    .map(|group| group.name.clone())
+                    .unwrap_or_default();
+                self.group_rename = Some((id, name, true));
+            }
+            TabGroupAction::Move(path, group) => self.state.set_tab_group(&path, group),
+            TabGroupAction::Toggle(id) => {
+                if let Some(group) = self.state.tab_groups.iter_mut().find(|g| g.id == id) {
+                    group.active = !group.active;
+                }
+            }
+            TabGroupAction::ShowOnly(id) => {
+                for group in &mut self.state.tab_groups {
+                    group.active = group.id == id;
+                }
+            }
+            TabGroupAction::Recolor(id, color) => {
+                if let Some(group) = self.state.tab_groups.iter_mut().find(|g| g.id == id) {
+                    group.color = color;
+                }
+            }
+            TabGroupAction::Rename(id) => {
+                if let Some(group) = self.state.tab_groups.iter().find(|g| g.id == id) {
+                    self.group_rename = Some((id, group.name.clone(), true));
+                }
+            }
+            TabGroupAction::Ungroup(id) => self.state.tab_groups.retain(|group| group.id != id),
+        }
+        // Hiding the group being read switches to a tab that is still shown.
+        if let Some(current) = self.current_path.clone()
+            && !self.state.tab_visible(&current)
+            && let Some(next) = self.state.visible_tabs().first().cloned()
+        {
+            self.open_document(next);
+        }
+        self.persist();
+    }
+
+    fn tab_group_rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some((id, mut name, focus)) = self.group_rename.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut focus_now = focus;
+        let close = popover_dialog(
+            ctx,
+            "tab-group-name",
+            "Name this group",
+            None,
+            300.0,
+            |ui| {
+                let response = ui.add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::TextEdit::singleline(&mut name)
+                        .hint_text("For example: Physics exam")
+                        .vertical_align(Align::Center)
+                        .margin(Margin::symmetric(10, 6)),
+                );
+                if std::mem::take(&mut focus_now) {
+                    response.request_focus();
+                }
+                save = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                dialog_actions(ui, |ui| {
+                    save |= primary_button(ui, "Save", !name.trim().is_empty()).clicked();
+                });
+            },
+        );
+        if save && !name.trim().is_empty() {
+            if let Some(group) = self.state.tab_groups.iter_mut().find(|g| g.id == id) {
+                group.name = name.trim().to_owned();
+            }
+            self.persist();
+        } else if !close {
+            self.group_rename = Some((id, name, focus_now));
+        }
     }
 
     fn close_document_tab(&mut self, path: &Path) {
@@ -1173,16 +1394,18 @@ impl SnaPdfApp {
         }
         let index = self
             .state
-            .open_documents
+            .visible_tabs()
             .iter()
             .position(|open| open == path);
         self.state.open_documents.retain(|open| open != path);
+        self.state.set_tab_group(path, None);
         self.state.record_closed(path);
         if self.current_path.as_deref() == Some(path) {
+            // The neighbouring tab that is actually on screen.
+            let visible = self.state.visible_tabs();
             let next = index.and_then(|index| {
-                self.state
-                    .open_documents
-                    .get(index.min(self.state.open_documents.len().saturating_sub(1)))
+                visible
+                    .get(index.min(visible.len().saturating_sub(1)))
                     .cloned()
             });
             if let Some(next) = next {
@@ -1700,9 +1923,23 @@ impl SnaPdfApp {
                     && query == self.search_query =>
                 {
                     self.search_matches = matches;
-                    self.search_index = 0;
-                    if let Some(first) = self.search_matches.first() {
-                        self.jump_to_page = Some(first.page_index);
+                    // Keep a match chosen from another file's results selected
+                    // instead of jumping back to the first match.
+                    let focused = self.search_focus.and_then(|(page, occurrence)| {
+                        self.search_matches
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, result)| result.page_index == page)
+                            .nth(occurrence)
+                            .map(|(index, _)| index)
+                    });
+                    if let Some(index) = focused {
+                        self.search_index = index;
+                    } else {
+                        self.search_index = 0;
+                        if let Some(first) = self.search_matches.first() {
+                            self.jump_to_page = Some(first.page_index);
+                        }
                     }
                     self.status = if self.search_matches.is_empty() {
                         format!("No matches for “{}”.", self.search_query)
@@ -2055,6 +2292,7 @@ impl SnaPdfApp {
     }
 
     fn run_search(&mut self, ctx: &egui::Context) {
+        self.search_focus = None;
         self.search_request_id = self.search_request_id.wrapping_add(1);
         self.search_matches.clear();
         self.search_index = 0;
@@ -2179,14 +2417,25 @@ impl SnaPdfApp {
                     .map(|(index, result)| (path.clone(), result.page_index, Some(index))),
             );
         }
-        for file in &self.tab_search_matches {
+        // The open PDF's own matches are listed above, one per occurrence;
+        // repeating it from the tab and project scans would revisit its pages.
+        let current = self.current_path.clone();
+        for file in self
+            .tab_search_matches
+            .iter()
+            .filter(|file| Some(&file.path) != current.as_ref())
+        {
             targets.extend(
                 file.matches
                     .iter()
                     .map(|result| (file.path.clone(), result.page_index, None)),
             );
         }
-        for file in &self.workspace_search_matches {
+        for file in self
+            .workspace_search_matches
+            .iter()
+            .filter(|file| Some(&file.path) != current.as_ref())
+        {
             targets.extend(
                 file.matches
                     .iter()
@@ -2201,13 +2450,14 @@ impl SnaPdfApp {
             (self.search_navigation_index as isize + direction).rem_euclid(len) as usize;
         let (path, page, current_match) = targets[self.search_navigation_index].clone();
         if self.current_path.as_deref() == Some(path.as_path()) {
-            if let Some(index) = current_match {
+            let occurrence = current_match.map_or(0, |index| {
                 self.search_index = index;
-            }
-            self.jump_to_page = Some(page);
+                self.occurrence_on_page(index)
+            });
+            self.focus_search_match(page, occurrence);
         } else {
             self.open_document(path);
-            self.jump_to_page = Some(page);
+            self.focus_search_match(page, 0);
         }
         self.status = format!(
             "Match {} of {} · page {}",
@@ -2217,18 +2467,35 @@ impl SnaPdfApp {
         );
     }
 
+    /// Show one match: bring its page in, then centre and emphasise the
+    /// occurrence once the page's text layer is available.
+    fn focus_search_match(&mut self, page: usize, occurrence: usize) {
+        self.jump_to_page = Some(page);
+        self.search_focus = Some((page, occurrence));
+        self.search_scroll_pending = true;
+        self.request_text(page, self.generation);
+    }
+
+    /// The occurrence number of `self.search_matches[index]` on its page.
+    fn occurrence_on_page(&self, index: usize) -> usize {
+        let page = self.search_matches[index].page_index;
+        self.search_matches[..index]
+            .iter()
+            .filter(|result| result.page_index == page)
+            .count()
+    }
+
     fn search_navigation_len(&self) -> usize {
+        let elsewhere = |files: &[PdfFileSearchMatches]| {
+            files
+                .iter()
+                .filter(|file| Some(&file.path) != self.current_path.as_ref())
+                .map(|file| file.matches.len())
+                .sum::<usize>()
+        };
         self.search_matches.len()
-            + self
-                .tab_search_matches
-                .iter()
-                .map(|file| file.matches.len())
-                .sum::<usize>()
-            + self
-                .workspace_search_matches
-                .iter()
-                .map(|file| file.matches.len())
-                .sum::<usize>()
+            + elsewhere(&self.tab_search_matches)
+            + elsewhere(&self.workspace_search_matches)
     }
 
     fn set_reader_mode(&mut self, ctx: &egui::Context, enabled: bool) {
@@ -2476,10 +2743,10 @@ impl SnaPdfApp {
                 None
             }
         });
+        let documents = self.state.visible_tabs();
         if let Some(direction) = tab_direction
-            && self.state.open_documents.len() > 1
+            && documents.len() > 1
         {
-            let documents = self.state.open_documents.clone();
             let current = self
                 .current_path
                 .as_ref()
@@ -2715,13 +2982,13 @@ impl SnaPdfApp {
         }
         egui::Panel::left("project-sidebar")
             .resizable(true)
-            .default_size(340.0)
+            .default_size(280.0)
             .min_size(0.0)
             .max_size(f32::INFINITY)
             .frame(
                 Frame::new()
                     .fill(theme::sidebar_bg())
-                    .stroke(Stroke::new(1.0, theme::ui_rgb(48, 48, 48)))
+                    .stroke(Stroke::new(1.0, theme::chrome_line()))
                     .inner_margin(Margin::same(10)),
             )
             .show(root, |ui| {
@@ -2735,110 +3002,73 @@ impl SnaPdfApp {
                     for font in ui.style_mut().text_styles.values_mut() {
                         font.size *= explorer_factor;
                     }
-                    let mut actions_inline = false;
+                    // One segmented control for the three views, and a single
+                    // "+" menu for actions, instead of a row of six icons.
                     ui.horizontal(|ui| {
-                        for (tab, icon, help) in [
-                            (
-                                SidebarTab::Library,
-                                RailIcon::Files,
-                                "Projects and recent PDFs",
-                            ),
-                            (SidebarTab::Contents, RailIcon::Contents, "Document outline"),
-                            (SidebarTab::Search, RailIcon::Search, "Find (Ctrl+F)"),
-                        ] {
-                            if rail_button(ui, self.sidebar_tab == tab, icon)
-                                .on_hover_text(help)
-                                .clicked()
-                            {
-                                if tab == SidebarTab::Search {
-                                    self.open_search();
-                                } else {
-                                    self.sidebar_tab = tab;
-                                    self.show_search = false;
-                                }
-                            }
-                        }
-                        // Library actions share the tab row when there is room
-                        // and move to their own row in a narrow sidebar.
-                        actions_inline = self.sidebar_tab == SidebarTab::Library
-                            && ui.available_width() >= 3.0 * 36.0 * sidebar_visual_scale(ui);
-                        if actions_inline {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if chrome_button(
-                                    ui,
-                                    ToolbarIcon::Refresh,
-                                    false,
-                                    true,
-                                    "Rescan project folders",
-                                )
-                                .clicked()
-                                {
-                                    self.refresh_projects();
-                                }
-                                if chrome_button(
-                                    ui,
-                                    ToolbarIcon::FolderPlus,
-                                    false,
-                                    true,
-                                    "Add a project folder",
-                                )
-                                .clicked()
-                                {
-                                    self.add_project_dialog();
-                                }
-                                if chrome_button(
-                                    ui,
-                                    ToolbarIcon::OpenFile,
-                                    false,
-                                    true,
-                                    "Open a PDF (Ctrl+O)",
-                                )
-                                .clicked()
-                                {
-                                    self.open_file_dialog();
-                                }
+                        let mut chosen = None;
+                        Frame::new()
+                            .fill(theme::ui_rgb(32, 32, 32))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (tab, icon, help) in [
+                                        (
+                                            SidebarTab::Library,
+                                            RailIcon::Files,
+                                            "Projects and recent PDFs",
+                                        ),
+                                        (
+                                            SidebarTab::Contents,
+                                            RailIcon::Contents,
+                                            "Document outline",
+                                        ),
+                                        (SidebarTab::Search, RailIcon::Search, "Find (Ctrl+F)"),
+                                    ] {
+                                        if rail_button(ui, self.sidebar_tab == tab, icon)
+                                            .on_hover_text(help)
+                                            .clicked()
+                                        {
+                                            chosen = Some(tab);
+                                        }
+                                    }
+                                });
                             });
+                        match chosen {
+                            Some(SidebarTab::Search) => self.open_search(),
+                            Some(tab) => {
+                                self.sidebar_tab = tab;
+                                self.show_search = false;
+                            }
+                            None => {}
                         }
-                    });
-                    if self.sidebar_tab == SidebarTab::Library && !actions_inline {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if chrome_button(
-                                    ui,
-                                    ToolbarIcon::Refresh,
-                                    false,
-                                    true,
-                                    "Rescan project folders",
-                                )
-                                .clicked()
-                                {
-                                    self.refresh_projects();
-                                }
-                                if chrome_button(
-                                    ui,
-                                    ToolbarIcon::FolderPlus,
-                                    false,
-                                    true,
-                                    "Add a project folder",
-                                )
-                                .clicked()
-                                {
-                                    self.add_project_dialog();
-                                }
-                                if chrome_button(
-                                    ui,
-                                    ToolbarIcon::OpenFile,
-                                    false,
-                                    true,
-                                    "Open a PDF (Ctrl+O)",
-                                )
-                                .clicked()
-                                {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let add = chrome_button(
+                                ui,
+                                ToolbarIcon::Plus,
+                                false,
+                                true,
+                                "Open a PDF or add a folder",
+                            );
+                            egui::Popup::menu(&add).show(|ui| {
+                                ui.set_min_width(200.0);
+                                if ui.button("Open PDF…   Ctrl+O").clicked() {
                                     self.open_file_dialog();
+                                    ui.close();
+                                }
+                                if ui.button("Add project folder…").clicked() {
+                                    self.add_project_dialog();
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Rescan folders").clicked() {
+                                    self.refresh_projects();
+                                    ui.close();
                                 }
                             });
                         });
-                    }
+                    });
                     ui.add_space(6.0);
                     if self.sidebar_tab == SidebarTab::Contents {
                         self.outline_sidebar(ui);
@@ -2848,14 +3078,16 @@ impl SnaPdfApp {
                         self.search_sidebar(ui);
                         return;
                     }
-                    ui.add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::TextEdit::singleline(&mut self.sidebar_search)
-                            .hint_text("Filter PDFs")
-                            .desired_width(f32::INFINITY)
-                            .vertical_align(Align::Center)
-                            .margin(Margin::symmetric(9, 6)),
-                    );
+                    with_field_outline(ui, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::TextEdit::singleline(&mut self.sidebar_search)
+                                .hint_text("Filter PDFs")
+                                .desired_width(f32::INFINITY)
+                                .vertical_align(Align::Center)
+                                .margin(Margin::symmetric(9, 6)),
+                        )
+                    });
                     ui.add_space(7.0);
 
                     ScrollArea::vertical()
@@ -2965,7 +3197,7 @@ impl SnaPdfApp {
                                             if let Some(action) = render_pdf_tree(
                                                 ui,
                                                 &tree,
-                                                0,
+                                                1,
                                                 self.current_path.as_deref(),
                                                 &self.state.file_aliases,
                                                 &mut self.collapsed_directories,
@@ -3110,11 +3342,12 @@ impl SnaPdfApp {
                                     .add(
                                         egui::Button::new(
                                             RichText::new("Add folder")
-                                                .size(13.5 * explorer_factor)
-                                                .color(theme::ON_ACCENT),
+                                                .size(13.0 * explorer_factor)
+                                                .color(theme::accent_blue_text()),
                                         )
-                                        .fill(theme::accent_blue())
-                                        .corner_radius(CornerRadius::same(7)),
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0, theme::accent_blue()))
+                                        .corner_radius(CornerRadius::same(6)),
                                     )
                                     .clicked()
                                 {
@@ -3206,7 +3439,7 @@ impl SnaPdfApp {
                                     if let Some(action) = render_pdf_tree(
                                         ui,
                                         &tree,
-                                        0,
+                                        1,
                                         self.current_path.as_deref(),
                                         &self.state.file_aliases,
                                         &mut self.collapsed_directories,
@@ -3389,7 +3622,7 @@ impl SnaPdfApp {
             .as_deref()
             .map(|path| self.state.display_name(path))
             .unwrap_or_else(|| "No PDF open".to_owned());
-        ui.label(RichText::new(title).size(13.0 * scale).strong());
+        ui.label(RichText::new(title).font(semibold(13.0 * scale)));
         ui.add_space(3.0);
         if self.current_path.is_none() {
             ui.label(RichText::new("Open a PDF to view its sections.").color(theme::muted()));
@@ -3566,9 +3799,10 @@ impl SnaPdfApp {
 
     fn document_tabs(&mut self, ui: &mut egui::Ui) {
         let scale = toolbar_visual_scale(ui);
-        let documents = self.state.open_documents.clone();
+        let documents = self.state.visible_tabs();
         let mut activate = None;
         let mut close = None;
+        let mut group_action = None;
         let tab_height = 38.0 * scale;
         // Tabs fill the row height, so their bottoms meet the bar below; the
         // strip's buttons centre on the tab labels instead of hugging the edge.
@@ -3581,7 +3815,35 @@ impl SnaPdfApp {
             }
             ui.add_space(6.0 * scale);
             let corner_buttons = if self.state.hide_study_chat { 1.0 } else { 2.0 };
-            let new_tab_width = 34.0 * scale + corner_buttons * 32.0 * scale + 12.0 * scale;
+            let groups = self.state.tab_groups.clone();
+            let chips_width = groups.len() as f32 * 84.0 * scale;
+            let new_tab_width =
+                34.0 * scale + corner_buttons * 32.0 * scale + 12.0 * scale + chips_width;
+            // Chips are drawn in group order, each just before its own tabs;
+            // hidden groups keep their place as collapsed chips.
+            let mut next_chip = 0;
+            let mut underlines: Vec<(Color32, f32, f32, f32)> = Vec::new();
+            let mut draw_chips_until =
+                |ui: &mut egui::Ui,
+                 until: usize,
+                 underlines: &mut Vec<(Color32, f32, f32, f32)>| {
+                    let mut action = None;
+                    while next_chip < until.min(groups.len()) {
+                        let group = &groups[next_chip];
+                        let (rect, chip_action) = tab_group_chip(ui, group, tab_height);
+                        if group.active {
+                            underlines.push((
+                                tab_group_color(group.color),
+                                rect.center().x,
+                                rect.right() + 4.0 * scale,
+                                rect.center().y + tab_height / 2.0,
+                            ));
+                        }
+                        action = chip_action.or(action);
+                        next_chip += 1;
+                    }
+                    action
+                };
             let tab_width = ((ui.available_width() - new_tab_width)
                 / documents.len().max(1) as f32)
                 .clamp(44.0 * scale, 236.0 * scale);
@@ -3591,6 +3853,22 @@ impl SnaPdfApp {
                     .position(|path| self.current_path.as_deref() == Some(path.as_path()));
                 for (index, path) in documents.iter().enumerate() {
                     let active = active_index == Some(index);
+                    let tab_group_index =
+                        groups.iter().position(|group| group.members.contains(path));
+                    // The first tab of a group gets its chip (and any hidden
+                    // groups before it); ungrouped tabs come after every chip.
+                    let starts_group = tab_group_index.is_some()
+                        && (index == 0
+                            || groups
+                                .iter()
+                                .position(|group| group.members.contains(&documents[index - 1]))
+                                != tab_group_index);
+                    if starts_group || tab_group_index.is_none() {
+                        let until = tab_group_index.map_or(groups.len(), |group| group + 1);
+                        if let Some(action) = draw_chips_until(ui, until, &mut underlines) {
+                            group_action = Some(action);
+                        }
+                    }
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(tab_width, tab_height), Sense::click());
                     let close_rect = Rect::from_center_size(
@@ -3636,7 +3914,7 @@ impl SnaPdfApp {
                     let mut job = egui::text::LayoutJob::single_section(
                         self.state.display_name(path),
                         egui::TextFormat {
-                            font_id: FontId::proportional(12.5 * scale),
+                            font_id: FontId::proportional(13.0 * scale),
                             color: if active {
                                 theme::ui_rgb(240, 240, 240)
                             } else {
@@ -3672,6 +3950,49 @@ impl SnaPdfApp {
                             theme::ui_rgb(200, 200, 200),
                         );
                     }
+                    let group = self.state.tab_group_of(path);
+                    // The active tab is lifted into the toolbar, so the group's
+                    // line passes under every other tab only.
+                    if let Some(group) = group
+                        && !active
+                    {
+                        underlines.push((
+                            tab_group_color(group.color),
+                            rect.left(),
+                            rect.right(),
+                            rect.bottom(),
+                        ));
+                    }
+                    let current_group = group.map(|group| group.id);
+                    let groups: Vec<(u64, String)> = self
+                        .state
+                        .tab_groups
+                        .iter()
+                        .map(|group| (group.id, group.name.clone()))
+                        .collect();
+                    egui::Popup::context_menu(&response).show(|ui| {
+                        if ui.button("Add to new group").clicked() {
+                            group_action = Some(TabGroupAction::NewGroup(path.clone()));
+                            ui.close();
+                        }
+                        for (id, name) in &groups {
+                            if Some(*id) != current_group
+                                && ui.button(format!("Move to {name}")).clicked()
+                            {
+                                group_action = Some(TabGroupAction::Move(path.clone(), Some(*id)));
+                                ui.close();
+                            }
+                        }
+                        if current_group.is_some() && ui.button("Remove from group").clicked() {
+                            group_action = Some(TabGroupAction::Move(path.clone(), None));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Close tab").clicked() {
+                            close = Some(path.clone());
+                            ui.close();
+                        }
+                    });
                     if close_response.clicked() || response.middle_clicked() {
                         close = Some(path.clone());
                     } else if response.clicked() {
@@ -3679,6 +4000,15 @@ impl SnaPdfApp {
                     }
                     response.on_hover_text(path.display().to_string());
                 }
+            }
+            if let Some(action) = draw_chips_until(ui, groups.len(), &mut underlines) {
+                group_action = Some(action);
+            }
+            for (color, left, right, bottom) in underlines {
+                ui.painter().line_segment(
+                    [pos2(left, bottom - 1.5), pos2(right, bottom - 1.5)],
+                    Stroke::new(2.5, color),
+                );
             }
             if chrome_button(ui, ToolbarIcon::Plus, false, true, "Open PDF (Ctrl+O)").clicked() {
                 self.open_file_dialog();
@@ -3708,6 +4038,9 @@ impl SnaPdfApp {
                 }
             });
         });
+        if let Some(action) = group_action {
+            self.apply_tab_group_action(action);
+        }
         if let Some(path) = close {
             self.close_document_tab(&path);
         } else if let Some(path) = activate {
@@ -3728,8 +4061,7 @@ impl SnaPdfApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SEARCH")
-                    .size(11.5 * scale)
-                    .strong()
+                    .font(semibold(11.5 * scale))
                     .color(theme::muted()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3759,13 +4091,15 @@ impl SnaPdfApp {
             ui.ctx()
                 .memory_mut(|memory| memory.request_focus(search_field_id));
         }
-        let response = ui.add_sized(
-            [ui.available_width(), 32.0],
-            egui::TextEdit::singleline(&mut self.search_query)
-                .id(search_field_id)
-                .hint_text("Search PDFs")
-                .margin(Margin::symmetric(8, 6)),
-        );
+        let response = with_field_outline(ui, |ui| {
+            ui.add_sized(
+                [ui.available_width(), 32.0],
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .id(search_field_id)
+                    .hint_text("Search PDFs")
+                    .margin(Margin::symmetric(8, 6)),
+            )
+        });
         if response.changed() {
             self.run_search(ui.ctx());
         }
@@ -3838,7 +4172,8 @@ impl SnaPdfApp {
                     );
                     if response.clicked() {
                         self.search_index = index;
-                        self.jump_to_page = Some(result.page_index);
+                        let occurrence = self.occurrence_on_page(index);
+                        self.focus_search_match(result.page_index, occurrence);
                     }
                 }
             }
@@ -3848,6 +4183,7 @@ impl SnaPdfApp {
         let tab_result_count = self
             .tab_search_matches
             .iter()
+            .filter(|file| Some(&file.path) != self.current_path.as_ref())
             .map(|result| result.matches.len())
             .sum::<usize>();
         if collapsible_section_header(ui, "OPEN TABS", tab_result_count, self.search_tabs_expanded)
@@ -3870,12 +4206,15 @@ impl SnaPdfApp {
         } else if self.search_tabs_expanded {
             let matches = self.tab_search_matches.clone();
             let mut activate = None;
-            for file in &matches {
+            for file in matches
+                .iter()
+                .filter(|file| Some(&file.path) != self.current_path.as_ref())
+            {
                 for result in &file.matches {
                     let response = search_result_row(
                         ui,
                         &format!(
-                            "{} · p. {}",
+                            "{} · pg {}",
                             elide(&file_name(&file.path), 20),
                             result.page_index + 1
                         ),
@@ -3889,7 +4228,7 @@ impl SnaPdfApp {
             }
             if let Some((path, page)) = activate {
                 self.open_document(path);
-                self.jump_to_page = Some(page);
+                self.focus_search_match(page, 0);
             }
         }
 
@@ -3897,6 +4236,7 @@ impl SnaPdfApp {
         let project_result_count = self
             .workspace_search_matches
             .iter()
+            .filter(|file| Some(&file.path) != self.current_path.as_ref())
             .map(|result| result.matches.len())
             .sum::<usize>();
         if collapsible_section_header(
@@ -3924,12 +4264,15 @@ impl SnaPdfApp {
         } else if self.search_project_expanded {
             let matches = self.workspace_search_matches.clone();
             let mut activate = None;
-            for file in &matches {
+            for file in matches
+                .iter()
+                .filter(|file| Some(&file.path) != self.current_path.as_ref())
+            {
                 for result in &file.matches {
                     let response = search_result_row(
                         ui,
                         &format!(
-                            "{} · p. {}",
+                            "{} · pg {}",
                             elide(&file_name(&file.path), 20),
                             result.page_index + 1
                         ),
@@ -3943,7 +4286,7 @@ impl SnaPdfApp {
             }
             if let Some((path, page)) = activate {
                 self.open_document(path);
-                self.jump_to_page = Some(page);
+                self.focus_search_match(page, 0);
             }
         }
     }
@@ -3988,7 +4331,7 @@ impl SnaPdfApp {
         if self.current_path.is_none() {
             return;
         }
-        egui::Panel::top("toolbar")
+        let toolbar = egui::Panel::top("toolbar")
             .frame(
                 Frame::new()
                     .fill(theme::toolbar_bg())
@@ -4000,7 +4343,7 @@ impl SnaPdfApp {
                 let row =
                     Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 26.0 * scale));
                 ui.allocate_rect(row, Sense::hover());
-                let center_width = (300.0 * scale).min(row.width() / 3.0);
+                let center_width = (380.0 * scale).min(row.width() / 2.6);
                 let center = Rect::from_center_size(row.center(), vec2(center_width, row.height()));
                 let left = Rect::from_min_max(row.min, pos2(center.left(), row.bottom()));
                 let right = Rect::from_min_max(pos2(center.right(), row.top()), row.max);
@@ -4042,6 +4385,14 @@ impl SnaPdfApp {
                     |ui| self.toolbar_document_actions(ui),
                 );
             });
+        // A hairline under the toolbar, as in Edge and Firefox, separates the
+        // chrome from the sidebar and the page canvas.
+        let edge = toolbar.response.rect;
+        root.painter().hline(
+            edge.x_range(),
+            edge.bottom() - 0.5,
+            Stroke::new(1.0, theme::chrome_line()),
+        );
     }
 
     /// The full-width path row: every folder is clickable, the file name
@@ -4153,7 +4504,7 @@ impl SnaPdfApp {
         };
 
         let scale = toolbar_visual_scale(ui);
-        let font = FontId::proportional(12.5 * scale);
+        let font = FontId::proportional(13.0 * scale);
         let text_width = ui
             .painter()
             .layout_no_wrap(label.clone(), font.clone(), theme::muted())
@@ -4249,67 +4600,114 @@ impl SnaPdfApp {
             self.open_current_directory();
         }
     }
+    /// Centre cluster, as in Firefox and Edge: page navigation, then zoom
+    /// with the current level always visible.
     fn toolbar_page_controls(&mut self, ui: &mut egui::Ui) {
         let scale = toolbar_visual_scale(ui);
         ui.spacing_mut().item_spacing.x = 2.0 * scale;
+        if !self.page_sizes.is_empty() {
+            let pages = self.page_sizes.len();
+            if chrome_button(
+                ui,
+                ToolbarIcon::ChevronUp,
+                false,
+                self.current_page > 0,
+                "Previous page",
+            )
+            .clicked()
+                && self.current_page > 0
+            {
+                self.jump_to_page = Some(self.current_page - 1);
+            }
+            if chrome_button(
+                ui,
+                ToolbarIcon::ChevronDown,
+                false,
+                self.current_page + 1 < pages,
+                "Next page",
+            )
+            .clicked()
+                && self.current_page + 1 < pages
+            {
+                self.jump_to_page = Some(self.current_page + 1);
+            }
+            ui.add_space(4.0 * scale);
+            if !self.page_entry_editing {
+                self.page_entry = (self.current_page + 1).to_string();
+            }
+            let response = with_field_outline(ui, |ui| {
+                ui.add_sized(
+                    [40.0 * scale, 22.0 * scale],
+                    egui::TextEdit::singleline(&mut self.page_entry)
+                        .id(egui::Id::new(PAGE_ENTRY_ID))
+                        .horizontal_align(Align::Center)
+                        .vertical_align(Align::Center)
+                        .margin(Margin::symmetric(4, 2)),
+                )
+            });
+            self.page_entry_editing = response.has_focus();
+            if response.changed()
+                && let Ok(page) = self.page_entry.trim().parse::<usize>()
+                && (1..=pages).contains(&page)
+            {
+                self.jump_to_page = Some(page - 1);
+            }
+            if response.lost_focus()
+                && !response.has_focus()
+                && !self
+                    .page_entry
+                    .trim()
+                    .parse::<usize>()
+                    .is_ok_and(|page| (1..=pages).contains(&page))
+            {
+                self.page_entry = (self.current_page + 1).to_string();
+            }
+            ui.add_space(4.0 * scale);
+            ui.label(
+                RichText::new(format!("of {pages}"))
+                    .size(13.0 * scale)
+                    .color(theme::muted()),
+            );
+            toolbar_divider(ui);
+        }
         // Document zoom is independent from every interface scale.
         if chrome_button(ui, ToolbarIcon::ZoomOut, false, true, "Zoom out (Ctrl+-)").clicked() {
-            let cursor = ui.ctx().input(|input| input.pointer.hover_pos());
-            self.apply_pinch_zoom(1.0 / 1.1, cursor, ui.ctx());
+            self.apply_pinch_zoom(1.0 / 1.1, None, ui.ctx());
         }
+        let percent = (self.zoom * 100.0).round() as i32;
+        let zoom_menu = ui
+            .add_sized(
+                [62.0 * scale, 24.0 * scale],
+                egui::Button::new(
+                    RichText::new(format!("{percent}% ▾"))
+                        .size(12.5 * scale)
+                        .color(theme::ui_rgb(220, 220, 220)),
+                )
+                .fill(ui.visuals().text_edit_bg_color())
+                .stroke(Stroke::new(1.0, theme::border()))
+                .corner_radius(CornerRadius::same(6)),
+            )
+            .on_hover_text("Zoom level");
+        egui::Popup::menu(&zoom_menu).show(|ui| {
+            if ui.button("Fit to width (Ctrl+0)").clicked() {
+                self.fit_width_requested = true;
+                ui.close();
+            }
+            ui.separator();
+            for level in [50, 75, 100, 125, 150, 200, 300] {
+                if ui
+                    .selectable_label(level == percent, format!("{level}%"))
+                    .clicked()
+                {
+                    let factor = level as f32 / 100.0 / self.zoom.max(0.01);
+                    self.apply_pinch_zoom(factor, None, ui.ctx());
+                    ui.close();
+                }
+            }
+        });
         if chrome_button(ui, ToolbarIcon::ZoomIn, false, true, "Zoom in (Ctrl++)").clicked() {
-            let cursor = ui.ctx().input(|input| input.pointer.hover_pos());
-            self.apply_pinch_zoom(1.1, cursor, ui.ctx());
+            self.apply_pinch_zoom(1.1, None, ui.ctx());
         }
-        if chrome_button(
-            ui,
-            ToolbarIcon::FitWidth,
-            false,
-            true,
-            &format!("Fit to width (now {}%)", (self.zoom * 100.0).round() as i32),
-        )
-        .clicked()
-        {
-            self.fit_width_requested = true;
-        }
-        toolbar_divider(ui);
-        if self.page_sizes.is_empty() {
-            return;
-        }
-        if !self.page_entry_editing {
-            self.page_entry = (self.current_page + 1).to_string();
-        }
-        let response = ui.add_sized(
-            [38.0 * scale, 22.0 * scale],
-            egui::TextEdit::singleline(&mut self.page_entry)
-                .id(egui::Id::new(PAGE_ENTRY_ID))
-                .horizontal_align(Align::Center)
-                .vertical_align(Align::Center)
-                .margin(Margin::symmetric(4, 2)),
-        );
-        self.page_entry_editing = response.has_focus();
-        if response.changed()
-            && let Ok(page) = self.page_entry.trim().parse::<usize>()
-            && (1..=self.page_sizes.len()).contains(&page)
-        {
-            self.jump_to_page = Some(page - 1);
-        }
-        if response.lost_focus()
-            && !response.has_focus()
-            && !self
-                .page_entry
-                .trim()
-                .parse::<usize>()
-                .is_ok_and(|page| (1..=self.page_sizes.len()).contains(&page))
-        {
-            self.page_entry = (self.current_page + 1).to_string();
-        }
-        ui.add_space(4.0 * scale);
-        ui.label(
-            RichText::new(format!("of {}", self.page_sizes.len()))
-                .size(13.0 * scale)
-                .color(theme::muted()),
-        );
     }
 
     fn toolbar_editing_tools(&mut self, ui: &mut egui::Ui) {
@@ -4398,97 +4796,103 @@ impl SnaPdfApp {
             ToolbarIcon::Math,
             "Math OCR (experimental)",
         );
-        toolbar_divider(ui);
-        if chrome_button(
-            ui,
-            ToolbarIcon::Undo,
-            false,
-            !self.annotation_undo.is_empty(),
-            "Undo",
-        )
-        .clicked()
-        {
-            self.undo_annotation();
-        }
-        if chrome_button(
-            ui,
-            ToolbarIcon::Redo,
-            false,
-            !self.annotation_redo.is_empty(),
-            "Redo",
-        )
-        .clicked()
-        {
-            self.redo_annotation();
+        // Undo and redo appear only once there is something to undo, so the
+        // toolbar stays short while just reading.
+        if !self.annotation_undo.is_empty() || !self.annotation_redo.is_empty() {
+            toolbar_divider(ui);
+            if chrome_button(
+                ui,
+                ToolbarIcon::Undo,
+                false,
+                !self.annotation_undo.is_empty(),
+                "Undo (Ctrl+Z)",
+            )
+            .clicked()
+            {
+                self.undo_annotation();
+            }
+            if chrome_button(
+                ui,
+                ToolbarIcon::Redo,
+                false,
+                !self.annotation_redo.is_empty(),
+                "Redo (Ctrl+Shift+Z)",
+            )
+            .clicked()
+            {
+                self.redo_annotation();
+            }
         }
     }
 
     /// Right-hand toolbar cluster, laid out right-to-left.
+    /// Right-hand toolbar cluster, laid out right-to-left. Only the everyday
+    /// actions stay visible; the rest live in the overflow menu.
     fn toolbar_document_actions(&mut self, ui: &mut egui::Ui) {
         let scale = toolbar_visual_scale(ui);
         ui.spacing_mut().item_spacing.x = 2.0 * scale;
-        let more = chrome_button(ui, ToolbarIcon::More, false, true, "More actions");
+        let has_annotations = !self.current_annotations().is_empty();
+        let more = chrome_button(ui, ToolbarIcon::More, false, true, "More");
         egui::Popup::menu(&more).show(|ui| {
+            ui.set_min_width(230.0);
+            if ui
+                .add_enabled(
+                    has_annotations,
+                    egui::Button::new("Save annotations into this PDF"),
+                )
+                .clicked()
+            {
+                self.confirm_save_to_source = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Reader mode").clicked() {
+                self.set_reader_mode(ui.ctx(), true);
+                ui.close();
+            }
+            if ui.button("Presentation (full screen)").clicked() {
+                self.set_presentation_mode(ui.ctx(), true);
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Open with another app…").clicked()
                 && let Some(path) = self.current_path.clone()
             {
                 self.request_open_with(path);
+                ui.close();
             }
             if ui.button("Hide toolbar").clicked() {
                 self.toolbar_visible = false;
+                ui.close();
             }
         });
-        if chrome_button(
-            ui,
-            ToolbarIcon::Present,
-            false,
-            true,
-            "Presentation mode — full screen",
-        )
-        .clicked()
+        // Unsaved annotations surface a save button, highlighted, as Edge does.
+        if has_annotations
+            && chrome_button(
+                ui,
+                ToolbarIcon::Save,
+                true,
+                true,
+                "Save annotations into this PDF",
+            )
+            .clicked()
         {
-            self.set_presentation_mode(ui.ctx(), true);
+            self.confirm_save_to_source = true;
         }
-        if chrome_button(
-            ui,
-            ToolbarIcon::Reader,
-            false,
-            true,
-            "Reader mode — hide the sidebar and toolbar",
-        )
-        .clicked()
-        {
-            self.set_reader_mode(ui.ctx(), true);
-        }
-        toolbar_divider(ui);
         if chrome_button(
             ui,
             ToolbarIcon::Export,
             false,
             true,
-            "Save annotated copy as…",
+            "Save a copy with annotations",
         )
         .clicked()
         {
             self.export_annotated_copy();
         }
-        let has_annotations = !self.current_annotations().is_empty();
-        if chrome_button(
-            ui,
-            ToolbarIcon::Save,
-            false,
-            has_annotations,
-            "Save annotations into this PDF",
-        )
-        .clicked()
-            && has_annotations
-        {
-            self.confirm_save_to_source = true;
-        }
         if chrome_button(ui, ToolbarIcon::Print, false, true, "Print (Ctrl+P)").clicked() {
             self.request_print();
         }
-        toolbar_divider(ui);
         let searching = self.sidebar_visible && self.sidebar_tab == SidebarTab::Search;
         if chrome_button(ui, ToolbarIcon::Search, searching, true, "Find (Ctrl+F)").clicked() {
             if searching {
@@ -4845,8 +5249,7 @@ impl SnaPdfApp {
                                         ui.set_min_width(220.0);
                                         ui.label(
                                             RichText::new(provider.label())
-                                                .size(chat_control_text_size(chat_font_size))
-                                                .strong(),
+                                                .font(semibold(chat_control_text_size(chat_font_size))),
                                         );
                                         ui.add(
                                             egui::Label::new(
@@ -5629,10 +6032,20 @@ impl SnaPdfApp {
                                     generation,
                                 };
 
-                                ui.painter().rect_filled(
-                                    page_rect.translate(vec2(4.0, 5.0)),
-                                    2.0,
-                                    Color32::from_black_alpha(90),
+                                // A soft, even shadow lifts the page off the canvas,
+                                // as in Firefox and Edge, instead of a hard border.
+                                ui.painter().add(
+                                    egui::epaint::Shadow {
+                                        offset: [0, 2],
+                                        blur: 12,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(if theme::is_light() {
+                                            45
+                                        } else {
+                                            110
+                                        }),
+                                    }
+                                    .as_shape(page_rect, CornerRadius::same(2)),
                                 );
                                 ui.painter()
                                     .rect_filled(page_rect, 1.0, Color32::from_gray(242));
@@ -5659,12 +6072,6 @@ impl SnaPdfApp {
                                         Color32::from_gray(80),
                                     );
                                 }
-                                ui.painter().rect_stroke(
-                                    page_rect,
-                                    1.0,
-                                    Stroke::new(1.0, Color32::from_gray(80)),
-                                    StrokeKind::Inside,
-                                );
                                 // The worker only renders near the focused page;
                                 // asking for farther pages would just bounce back
                                 // as skipped requests every frame.
@@ -5687,13 +6094,28 @@ impl SnaPdfApp {
                                     && !self.search_query.trim().is_empty()
                                     && let Some(glyphs) = self.text_layers.get(&index)
                                 {
-                                    paint_search_hits(
+                                    let focus = self
+                                        .search_focus
+                                        .filter(|(page, _)| *page == index)
+                                        .map(|(_, occurrence)| occurrence);
+                                    let focused = paint_search_hits(
                                         ui.painter(),
                                         glyphs,
                                         &self.search_query,
                                         page_rect,
                                         page_sizes[index],
+                                        focus,
                                     );
+                                    if let Some(rect) = focused
+                                        && std::mem::take(&mut self.search_scroll_pending)
+                                    {
+                                        // Centre the match itself, not the page top.
+                                        ui.scroll_to_rect_animation(
+                                            rect.expand(24.0),
+                                            Some(Align::Center),
+                                            egui::style::ScrollAnimation::none(),
+                                        );
+                                    }
                                 }
 
                                 let page_annotations = self.current_annotations()
@@ -6143,7 +6565,7 @@ impl SnaPdfApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Files").size(19.0).strong());
+                        ui.label(RichText::new("Files").font(semibold(19.0)));
                         ui.label(
                             RichText::new(format!(
                                 "{}  ·  {} PDFs in this folder tree",
@@ -6614,8 +7036,7 @@ impl SnaPdfApp {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new("Settings")
-                                    .size(19.0)
-                                    .strong()
+                                    .font(semibold(19.0))
                                     .color(theme::ui_rgb(240, 240, 240)),
                             );
                         });
@@ -6646,8 +7067,7 @@ impl SnaPdfApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(self.settings_page.label())
-                                    .size(17.0)
-                                    .strong()
+                                    .font(semibold(17.0))
                                     .color(theme::ui_rgb(240, 240, 240)),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7302,9 +7722,18 @@ impl SnaPdfApp {
                 .layout(Layout::top_down(Align::Center)),
             |ui| {
                 let action_frame = |ui: &mut egui::Ui, label: &str, shortcut: &str| {
+                    let id = ui.id().with(("empty-action", label));
+                    let hovered = ui
+                        .ctx()
+                        .data(|data| data.get_temp::<bool>(id).unwrap_or(false));
                     let response = Frame::new()
-                        .stroke(Stroke::new(1.0, theme::ui_rgb(58, 58, 58)))
-                        .corner_radius(CornerRadius::same(18))
+                        .fill(if hovered {
+                            theme::hover_bg()
+                        } else {
+                            theme::field_bg()
+                        })
+                        .stroke(Stroke::new(1.0, theme::border()))
+                        .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(14, 8))
                         .show(ui, |ui| {
                             ui.set_width(208.0);
@@ -7317,7 +7746,10 @@ impl SnaPdfApp {
                                 });
                             });
                         });
-                    response.response.interact(Sense::click())
+                    let response = response.response.interact(Sense::click());
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(id, response.hovered()));
+                    response
                 };
 
                 if action_frame(ui, "Open PDF", "Ctrl+O").clicked() {
@@ -7383,6 +7815,7 @@ impl eframe::App for SnaPdfApp {
         self.print_dialog(ui.ctx());
         self.update_prompt_dialog(ui.ctx());
         self.password_dialog(ui.ctx());
+        self.tab_group_rename_dialog(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -7429,37 +7862,12 @@ fn rail_button(ui: &mut egui::Ui, selected: bool, icon: RailIcon) -> Response {
     } else {
         theme::ui_rgb(148, 148, 148)
     };
-    let center = rect.center();
-    match icon {
-        RailIcon::Files => paint_folder_icon(ui.painter(), center, color, 1.0),
-        RailIcon::Contents => {
-            for y in [-6.0, 0.0, 6.0] {
-                ui.painter()
-                    .circle_filled(pos2(center.x - 7.0, center.y + y), 1.3, color);
-                ui.painter().line_segment(
-                    [
-                        pos2(center.x - 3.0, center.y + y),
-                        pos2(center.x + 8.0, center.y + y),
-                    ],
-                    Stroke::new(1.4, color),
-                );
-            }
-        }
-        RailIcon::Search => {
-            ui.painter().circle_stroke(
-                pos2(center.x - 2.0, center.y - 2.0),
-                6.0,
-                Stroke::new(1.6, color),
-            );
-            ui.painter().line_segment(
-                [
-                    pos2(center.x + 2.5, center.y + 2.5),
-                    pos2(center.x + 8.0, center.y + 8.0),
-                ],
-                Stroke::new(1.6, color),
-            );
-        }
-    }
+    let glyph = match icon {
+        RailIcon::Files => icon::FOLDER,
+        RailIcon::Contents => icon::LIST,
+        RailIcon::Search => icon::SEARCH,
+    };
+    paint_icon_glyph(ui.painter(), rect.center(), glyph, 17.0 * scale, color);
     response
 }
 
@@ -7546,21 +7954,64 @@ fn render_pdf_tree(
     pinned_folders: &[PathBuf],
     file_icons: SidebarFileIcons,
 ) -> Option<TreeAction> {
+    // Rows supply their own height; egui's default gap between widgets
+    // would add a second, uneven gap under every row.
+    let spacing = ui.spacing().item_spacing.y;
+    if depth == 1 {
+        // Pull the tree up against its project row, cancelling the gap
+        // egui left after that row.
+        ui.add_space(-spacing);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let action = render_pdf_tree_rows(
+        ui,
+        node,
+        depth,
+        current_path,
+        aliases,
+        collapsed,
+        pinned_files,
+        pinned_folders,
+        file_icons,
+    );
+    ui.spacing_mut().item_spacing.y = spacing;
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pdf_tree_rows(
+    ui: &mut egui::Ui,
+    node: &PdfTreeNode,
+    depth: usize,
+    current_path: Option<&Path>,
+    aliases: &HashMap<PathBuf, String>,
+    collapsed: &mut HashSet<PathBuf>,
+    pinned_files: &[PathBuf],
+    pinned_folders: &[PathBuf],
+    file_icons: SidebarFileIcons,
+) -> Option<TreeAction> {
     let mut action = None;
     let mut directories: Vec<_> = node.directories.values().collect();
     directories.sort_by_key(|child| !pinned_folders.contains(&child.path));
+    // Folders get a little air before them; files inside a folder sit close
+    // together, so a folder and its contents read as one block.
+    let block_gap = 4.0 * sidebar_visual_scale(ui);
+    let has_directories = !directories.is_empty();
+    let mut previous_open = false;
     for child in directories {
+        // Collapsed folders stack closely; a gap only separates a folder
+        // from the open contents of the one above it.
+        if previous_open {
+            ui.add_space(block_gap);
+        }
         let is_collapsed = collapsed.contains(&child.path);
-        let row = directory_row(
-            ui,
-            &child.name,
-            pdf_tree_count(child),
-            !is_collapsed,
-            tree_indent(depth),
-        );
-        row.body
-            .clone()
-            .on_hover_text(child.path.display().to_string());
+        previous_open = !is_collapsed;
+        let row = directory_row(ui, &child.name, !is_collapsed, tree_indent(depth));
+        row.body.clone().on_hover_text(format!(
+            "{}\n{} PDFs",
+            child.path.display(),
+            pdf_tree_count(child)
+        ));
         if row.body.clicked() && !row.options.clicked() {
             if is_collapsed {
                 collapsed.remove(&child.path);
@@ -7583,6 +8034,7 @@ fn render_pdf_tree(
             };
         }
         if !is_collapsed {
+            let top = row.body.rect.bottom();
             action = render_pdf_tree(
                 ui,
                 child,
@@ -7595,7 +8047,20 @@ fn render_pdf_tree(
                 file_icons,
             )
             .or(action);
+            // A guide line from the open folder's chevron down past its
+            // contents, as in a code editor's file tree.
+            let bottom = ui.min_rect().bottom();
+            let x = row.body.rect.left() + (tree_indent(depth) + 4.0) * sidebar_visual_scale(ui);
+            if bottom > top + 2.0 {
+                ui.painter().line_segment(
+                    [pos2(x, top + 1.0), pos2(x, bottom - 4.0)],
+                    Stroke::new(1.0, theme::tree_guide()),
+                );
+            }
         }
+    }
+    if has_directories && !node.files.is_empty() {
+        ui.add_space(block_gap);
     }
     for path in &node.files {
         let label = aliases
@@ -7603,20 +8068,22 @@ fn render_pdf_tree(
             .cloned()
             .unwrap_or_else(|| file_name(path));
         let selected = current_path == Some(path.as_path());
-        let row = nav_row(
+        let row = nav_row_sized(
             ui,
             &label,
             selected,
             NavIcon::File,
-            // Line file names up with the names of sibling folders, which sit
-            // after a chevron and folder icon.
+            // Files start where sibling folders' icons do, so a folder and
+            // the files beside it read as the same level.
+            // File names line up with sibling folders' names.
             tree_indent(depth)
                 + if file_icons == SidebarFileIcons::None {
-                    24.0
+                    8.0
                 } else {
-                    6.0
+                    2.0
                 },
             file_icons,
+            26.0,
         );
         register_rename_row(ui, &RenameTarget::File(path.clone()), row.rename_rect);
         if row.truncated {
@@ -7661,20 +8128,14 @@ fn toolbar_visual_scale(ui: &egui::Ui) -> f32 {
     (ui.spacing().interact_size.y / 18.0).clamp(0.1, 4.0)
 }
 
-fn directory_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    count: usize,
-    expanded: bool,
-    indent: f32,
-) -> SidebarRowResponse {
+fn directory_row(ui: &mut egui::Ui, name: &str, expanded: bool, indent: f32) -> SidebarRowResponse {
     let scale = sidebar_visual_scale(ui);
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 30.0 * scale), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), 27.0 * scale), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(
             rect.shrink2(vec2(1.0, 0.0)),
-            CornerRadius::same(5),
+            CornerRadius::same(6),
             theme::panel_bg(),
         );
     }
@@ -7698,26 +8159,18 @@ fn directory_row(
         chevron.to_vec(),
         Stroke::new(1.3 * scale, muted),
     ));
-    paint_folder_icon(ui.painter(), pos2(x + 19.0 * scale, y), muted, scale);
-    let count_rect = ui.painter().text(
-        pos2(rect.right() - 7.0 * scale, y),
-        Align2::RIGHT_CENTER,
-        count.to_string(),
-        FontId::proportional(11.5 * scale),
-        sidebar_count(),
-    );
-    let label_right = if response.hovered() {
-        rect.right() - 34.0 * scale
-    } else {
-        count_rect.left() - 8.0 * scale
-    };
+    // Like a code editor's explorer: chevron and name only, so deep folders
+    // keep room for their names.
+    let label_right = rect.right() - if response.hovered() { 34.0 } else { 8.0 } * scale;
+    // Folder names are SemiBold and brighter; file names are regular and
+    // softer, so the two never read as the same kind of row.
     let truncated = paint_elided_label(
         ui.painter(),
-        pos2(x + 32.0 * scale, y),
+        pos2(x + 16.0 * scale, y),
         name,
-        label_right - (x + 32.0 * scale),
-        FontId::proportional(13.0 * scale),
-        theme::ui_rgb(232, 232, 232),
+        label_right - (x + 16.0 * scale),
+        semibold(13.0 * scale),
+        theme::ui_rgb(236, 236, 236),
     );
     let options = sidebar_options_button(ui, rect, &response);
     SidebarRowResponse {
@@ -7725,7 +8178,7 @@ fn directory_row(
         options,
         truncated,
         rename_rect: Rect::from_min_max(
-            pos2(x + 31.0 * scale, rect.top() + 2.0 * scale),
+            pos2(x + 15.0 * scale, rect.top() + 2.0 * scale),
             pos2(rect.right() - 35.0 * scale, rect.bottom() - 2.0 * scale),
         ),
     }
@@ -7739,7 +8192,7 @@ fn project_header(
 ) -> SidebarRowResponse {
     let scale = sidebar_visual_scale(ui);
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 38.0 * scale), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), 28.0 * scale), Sense::click());
     let painter = ui.painter();
     if response.hovered() {
         painter.rect_filled(
@@ -7789,7 +8242,7 @@ fn project_header(
         pos2(text_left, center_y),
         name,
         count_rect.left() - 8.0 * scale - text_left,
-        FontId::proportional(14.0 * scale),
+        semibold(13.5 * scale),
         theme::ui_rgb(218, 220, 225),
     );
     let options = sidebar_options_button(ui, rect, &response);
@@ -7812,9 +8265,23 @@ fn nav_row(
     indent: f32,
     file_icons: SidebarFileIcons,
 ) -> SidebarRowResponse {
+    nav_row_sized(ui, label, selected, icon, indent, file_icons, 28.0)
+}
+
+/// A file row of a given height; project-tree files use a compact one so
+/// files in a folder sit closer together than folders do.
+fn nav_row_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    icon: NavIcon,
+    indent: f32,
+    file_icons: SidebarFileIcons,
+    height: f32,
+) -> SidebarRowResponse {
     let scale = sidebar_visual_scale(ui);
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 34.0 * scale), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), height * scale), Sense::click());
     let painter = ui.painter();
     if selected {
         painter.rect_filled(
@@ -7856,7 +8323,7 @@ fn nav_row(
         pos2(text_left, rect.center().y),
         label,
         rect.right() - reserved - text_left,
-        FontId::proportional(13.5 * scale),
+        FontId::proportional(13.0 * scale),
         if selected {
             theme::strong_text()
         } else {
@@ -8007,27 +8474,7 @@ fn popup_menu_row(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
 }
 
 fn paint_file_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32, scale: f32) {
-    let rect = Rect::from_center_size(center, vec2(8.0, 11.0) * scale);
-    painter.rect_stroke(
-        rect,
-        1.0 * scale,
-        Stroke::new(1.2 * scale, color),
-        StrokeKind::Inside,
-    );
-    painter.line_segment(
-        [
-            pos2(rect.left() + 2.0 * scale, center.y - 2.0 * scale),
-            pos2(rect.right() - 2.0 * scale, center.y - 2.0 * scale),
-        ],
-        Stroke::new(1.0 * scale, color.gamma_multiply(0.8)),
-    );
-    painter.line_segment(
-        [
-            pos2(rect.left() + 2.0 * scale, center.y + 2.0 * scale),
-            pos2(rect.right() - 2.0 * scale, center.y + 2.0 * scale),
-        ],
-        Stroke::new(1.0 * scale, color.gamma_multiply(0.8)),
-    );
+    paint_icon_glyph(painter, center, icon::FILE_PDF, 16.0 * scale, color);
 }
 
 /// Compact red PDF glyph inspired by the file association used in VS Code.
@@ -8059,52 +8506,11 @@ fn paint_vscode_pdf_icon(painter: &egui::Painter, center: egui::Pos2, scale: f32
 }
 
 fn paint_recent_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32, scale: f32) {
-    let tile = Rect::from_center_size(center, vec2(12.0, 12.0) * scale);
-    painter.rect_stroke(
-        tile,
-        CornerRadius::same(4),
-        Stroke::new(1.0 * scale, color.gamma_multiply(0.78)),
-        StrokeKind::Inside,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(
-            pos2(tile.left() + 3.0 * scale, tile.top() + 3.0 * scale),
-            pos2(tile.right() - 3.0 * scale, tile.top() + 5.0 * scale),
-        ),
-        1.0 * scale,
-        color,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(
-            pos2(tile.left() + 3.0 * scale, tile.top() + 7.0 * scale),
-            pos2(tile.right() - 5.0 * scale, tile.top() + 9.0 * scale),
-        ),
-        1.0 * scale,
-        color.gamma_multiply(0.72),
-    );
+    paint_icon_glyph(painter, center, icon::RECENT, 16.0 * scale, color);
 }
 
 fn paint_folder_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32, scale: f32) {
-    let body = Rect::from_min_max(
-        pos2(center.x - 8.0 * scale, center.y - 3.0 * scale),
-        pos2(center.x + 8.0 * scale, center.y + 6.0 * scale),
-    );
-    painter.rect_filled(body, CornerRadius::same(3), color.gamma_multiply(0.9));
-    painter.rect_filled(
-        Rect::from_min_max(
-            pos2(center.x - 7.0 * scale, center.y - 6.0 * scale),
-            pos2(center.x + 1.0 * scale, center.y),
-        ),
-        CornerRadius::same(2),
-        color,
-    );
-    painter.line_segment(
-        [
-            pos2(body.left() + 2.0 * scale, body.top() + 2.0 * scale),
-            pos2(body.right() - 2.0 * scale, body.top() + 2.0 * scale),
-        ],
-        Stroke::new(1.0 * scale, Color32::from_white_alpha(70)),
-    );
+    paint_icon_glyph(painter, center, icon::FOLDER, 16.0 * scale, color);
 }
 
 fn sidebar_section_header(ui: &mut egui::Ui, title: &str, subtitle: &str, accent: Color32) {
@@ -8115,7 +8521,7 @@ fn sidebar_section_header(ui: &mut egui::Ui, title: &str, subtitle: &str, accent
         pos2(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.0 * scale),
+        semibold(11.5 * scale),
         accent,
     );
     ui.painter().text(
@@ -8392,13 +8798,16 @@ fn nearest_glyph(
     })
 }
 
+/// Paint every match of `query` on a page. The `focus`-th occurrence is
+/// drawn stronger and its screen rectangle is returned, for centring.
 fn paint_search_hits(
     painter: &egui::Painter,
     glyphs: &[TextGlyph],
     query: &str,
     page_rect: Rect,
     source_size: [f32; 2],
-) {
+    focus: Option<usize>,
+) -> Option<Rect> {
     let mut characters = Vec::new();
     let mut glyph_for_character = Vec::new();
     for (glyph_index, glyph) in glyphs.iter().enumerate() {
@@ -8409,26 +8818,48 @@ fn paint_search_hits(
     }
     let needle = query.to_lowercase().chars().collect::<Vec<_>>();
     if needle.is_empty() || needle.len() > characters.len() {
-        return;
+        return None;
     }
+    let mut occurrence = 0;
+    let mut focused_rect = None;
     for start in 0..=characters.len() - needle.len() {
         if characters[start..start + needle.len()] != needle {
             continue;
         }
         let first = glyph_for_character[start];
         let last = glyph_for_character[start + needle.len() - 1];
+        let is_focus = focus == Some(occurrence);
+        occurrence += 1;
+        let mut union: Option<Rect> = None;
         for glyph in &glyphs[first..=last] {
             if let Some(bounds) = glyph.bounds {
+                let rect = pdf_bounds_screen_rect(bounds, page_rect, source_size);
+                union = Some(union.map_or(rect, |union| union.union(rect)));
                 painter.rect_filled(
-                    pdf_bounds_screen_rect(bounds, page_rect, source_size),
+                    rect,
                     1.0,
                     // Search matches are violet so they remain visually distinct from
-                    // user-created highlights, whose default ink is warm yellow.
-                    Color32::from_rgba_unmultiplied(176, 104, 255, 92),
+                    // user-created highlights, whose default ink is warm yellow. The
+                    // match being shown is orange and outlined.
+                    if is_focus {
+                        Color32::from_rgba_unmultiplied(255, 150, 30, 150)
+                    } else {
+                        Color32::from_rgba_unmultiplied(176, 104, 255, 92)
+                    },
                 );
             }
         }
+        if is_focus && let Some(union) = union {
+            painter.rect_stroke(
+                union.expand(2.0),
+                3.0,
+                Stroke::new(2.0, Color32::from_rgb(230, 120, 0)),
+                StrokeKind::Outside,
+            );
+            focused_rect = Some(union);
+        }
     }
+    focused_rect
 }
 
 fn paint_text_selection(
@@ -8579,8 +9010,7 @@ fn show_comment_card(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Comment")
-                                .size(11.0)
-                                .strong()
+                                .font(semibold(11.0))
                                 .color(theme::muted()),
                         );
                         if pinned {
@@ -8633,8 +9063,6 @@ enum ToolbarIcon {
     Folder,
     CollapseUp,
     Settings,
-    Reader,
-    Present,
     Attach,
     Capture,
     Send,
@@ -8651,10 +9079,8 @@ enum ToolbarIcon {
     Plus,
     ZoomIn,
     ZoomOut,
-    FitWidth,
-    Refresh,
-    FolderPlus,
-    OpenFile,
+    ChevronUp,
+    ChevronDown,
 }
 
 #[derive(Clone, Copy)]
@@ -8786,8 +9212,7 @@ fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 fn settings_card_title(ui: &mut egui::Ui, title: &str, description: &str) {
     ui.label(
         RichText::new(title)
-            .size(14.0)
-            .strong()
+            .font(semibold(14.0))
             .color(theme::ui_rgb(236, 236, 236)),
     );
     ui.label(RichText::new(description).size(12.0).color(theme::muted()));
@@ -8939,6 +9364,135 @@ fn theme_style(state: &AppState, ctx: &egui::Context) -> u8 {
     u8::from(light)
 }
 
+enum TabGroupAction {
+    NewGroup(PathBuf),
+    Move(PathBuf, Option<u64>),
+    Toggle(u64),
+    ShowOnly(u64),
+    Recolor(u64, usize),
+    Rename(u64),
+    Ungroup(u64),
+}
+
+const TAB_GROUP_COLORS: [Color32; 6] = [
+    Color32::from_rgb(66, 133, 244),
+    Color32::from_rgb(52, 168, 83),
+    Color32::from_rgb(230, 145, 0),
+    Color32::from_rgb(219, 68, 125),
+    Color32::from_rgb(142, 92, 214),
+    Color32::from_rgb(0, 150, 150),
+];
+
+fn tab_group_color(index: usize) -> Color32 {
+    TAB_GROUP_COLORS[index % TAB_GROUP_COLORS.len()]
+}
+
+/// A group's chip in the tab strip: click to show or hide its tabs,
+/// right-click for rename, colour, show-only, and ungroup.
+fn tab_group_chip(
+    ui: &mut egui::Ui,
+    group: &TabGroup,
+    height: f32,
+) -> (Rect, Option<TabGroupAction>) {
+    let scale = toolbar_visual_scale(ui);
+    let color = tab_group_color(group.color);
+    let label = if group.active {
+        group.name.clone()
+    } else {
+        format!("{}  {}", group.name, group.members.len())
+    };
+    let font = semibold(12.0 * scale);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        .min(140.0 * scale);
+    let (slot, response) =
+        ui.allocate_exact_size(vec2(text_width + 28.0 * scale, height), Sense::click());
+    let chip = Rect::from_center_size(
+        slot.center(),
+        vec2(slot.width() - 8.0 * scale, 22.0 * scale),
+    );
+    let hovered = response.hovered();
+    // Shown groups are a solid tag; hidden ones collapse to an outline with
+    // their tab count.
+    let text = if group.active {
+        ui.painter().rect_filled(
+            chip,
+            CornerRadius::same(6),
+            if hovered {
+                color.gamma_multiply(0.85)
+            } else {
+                color
+            },
+        );
+        Color32::WHITE
+    } else {
+        if hovered {
+            ui.painter()
+                .rect_filled(chip, CornerRadius::same(6), color.gamma_multiply(0.18));
+        }
+        ui.painter().rect_stroke(
+            chip,
+            CornerRadius::same(6),
+            Stroke::new(1.5, color),
+            StrokeKind::Inside,
+        );
+        theme::ui_rgb(215, 215, 215)
+    };
+    paint_elided_label(
+        ui.painter(),
+        pos2(chip.left() + 10.0 * scale, chip.center().y),
+        &label,
+        text_width,
+        font,
+        text,
+    );
+    let response = response.on_hover_text(if group.active {
+        "Hide this group's tabs (right-click for more)"
+    } else {
+        "Show this group's tabs (right-click for more)"
+    });
+    let mut action = response
+        .clicked()
+        .then_some(TabGroupAction::Toggle(group.id));
+    egui::Popup::context_menu(&response).show(|ui| {
+        if ui.button("Show only this group").clicked() {
+            action = Some(TabGroupAction::ShowOnly(group.id));
+            ui.close();
+        }
+        if ui.button("Rename").clicked() {
+            action = Some(TabGroupAction::Rename(group.id));
+            ui.close();
+        }
+        ui.horizontal(|ui| {
+            for index in 0..TAB_GROUP_COLORS.len() {
+                let (dot, clicked) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                ui.painter().circle(
+                    dot.center(),
+                    7.0,
+                    tab_group_color(index),
+                    if index == group.color % TAB_GROUP_COLORS.len() {
+                        Stroke::new(2.0, theme::strong_text())
+                    } else {
+                        Stroke::NONE
+                    },
+                );
+                if clicked.clicked() {
+                    action = Some(TabGroupAction::Recolor(group.id, index));
+                }
+            }
+        });
+        ui.separator();
+        if ui.button("Ungroup tabs").clicked() {
+            action = Some(TabGroupAction::Ungroup(group.id));
+            ui.close();
+        }
+    });
+    (chip, action)
+}
+
 /// Shared surface for every dialog: the Settings panel's colour, corners
 /// and shadow.
 fn dialog_frame() -> Frame {
@@ -8965,8 +9519,7 @@ fn dialog_header(ui: &mut egui::Ui, title: &str) -> bool {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(title)
-                .size(16.0)
-                .strong()
+                .font(semibold(16.0))
                 .color(theme::ui_rgb(240, 240, 240)),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9071,7 +9624,7 @@ fn dialog_actions(ui: &mut egui::Ui, add_actions: impl FnOnce(&mut egui::Ui)) {
 fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> Response {
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).size(13.5).color(theme::ON_ACCENT))
+        egui::Button::new(RichText::new(label).size(13.5).color(theme::on_accent()))
             .fill(theme::accent_blue())
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
@@ -9102,6 +9655,18 @@ fn apply_region_scale(ui: &mut egui::Ui, factor: f32) {
     for font in ui.style_mut().text_styles.values_mut() {
         font.size *= factor;
     }
+}
+
+/// Text fields inside `add` get the thin grey outline Edge and Firefox give
+/// their page-number and search boxes, darkening on hover.
+fn with_field_outline<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_stroke = Stroke::new(1.0, theme::border());
+        widgets.hovered.bg_stroke = Stroke::new(1.0, theme::ui_rgb(96, 96, 96));
+        add(ui)
+    })
+    .inner
 }
 
 /// Square, flat Edge-style toolbar button: no frame at rest, a soft rounded
@@ -9138,7 +9703,7 @@ fn chrome_button(
     } else {
         theme::ui_rgb(222, 222, 222)
     };
-    paint_toolbar_icon(ui.painter(), rect.center(), icon, color);
+    paint_toolbar_icon_scaled(ui.painter(), rect.center(), icon, color, scale);
     if help.is_empty() {
         response
     } else {
@@ -9327,8 +9892,7 @@ fn chat_empty_state(ui: &mut egui::Ui, text_size: f32) {
         ui.add_space(10.0);
         ui.label(
             RichText::new("What are you studying?")
-                .size((text_size + 1.5).clamp(13.0, 30.0))
-                .strong()
+                .font(semibold((text_size + 1.5).clamp(13.0, 30.0)))
                 .color(chat_text()),
         );
         ui.add_space(4.0);
@@ -10640,10 +11204,14 @@ fn append_markdown_span(
     code: bool,
     strikethrough: bool,
 ) {
-    let mut rich = RichText::new(text).size(size).color(color);
-    if strong {
-        rich = rich.strong();
-    }
+    // Markdown bold uses the real SemiBold face rather than a brighter colour.
+    let mut rich = RichText::new(text)
+        .font(if strong {
+            semibold(size)
+        } else {
+            FontId::proportional(size)
+        })
+        .color(color);
     if italics {
         rich = rich.italics();
     }
@@ -10662,478 +11230,63 @@ fn paint_toolbar_icon(
     icon: ToolbarIcon,
     color: Color32,
 ) {
-    let stroke = Stroke::new(1.6, color);
-    match icon {
-        ToolbarIcon::Comment => {
-            let bubble = Rect::from_center_size(center - vec2(0.0, 1.5), vec2(15.0, 11.0));
-            painter.rect_stroke(bubble, 3.5, stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    bubble.left_bottom() + vec2(4.0, 0.0),
-                    bubble.left_bottom() + vec2(1.5, 4.0),
-                ],
-                stroke,
-            );
-            for x in [-3.5, 0.0, 3.5] {
-                painter.circle_filled(center + vec2(x, -1.5), 0.85, color);
-            }
-        }
-        ToolbarIcon::Ocr => {
-            // Snip frame: four corner brackets around a scanned text line.
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let corner = center + vec2(7.0 * x, 6.0 * y);
-                painter.line_segment([corner, corner - vec2(4.0 * x, 0.0)], stroke);
-                painter.line_segment([corner, corner - vec2(0.0, 4.0 * y)], stroke);
-            }
-            painter.line_segment([center + vec2(-3.5, 0.0), center + vec2(3.5, 0.0)], stroke);
-        }
-        ToolbarIcon::Math => {
-            // Square-root sign over an x.
-            painter.add(egui::Shape::line(
-                vec![
-                    center + vec2(-8.0, 1.0),
-                    center + vec2(-5.5, 0.0),
-                    center + vec2(-3.0, 6.0),
-                    center + vec2(0.5, -7.0),
-                    center + vec2(8.0, -7.0),
-                ],
-                stroke,
-            ));
-            painter.line_segment([center + vec2(2.0, -2.5), center + vec2(7.0, 3.5)], stroke);
-            painter.line_segment([center + vec2(7.0, -2.5), center + vec2(2.0, 3.5)], stroke);
-        }
-        ToolbarIcon::Refresh => {
-            let radius = 6.0;
-            let points: Vec<_> = (0..=20)
-                .map(|step| {
-                    let angle = -0.6 + step as f32 / 20.0 * 5.0;
-                    center + vec2(angle.cos(), angle.sin()) * radius
-                })
-                .collect();
-            let tip = *points.last().expect("arc has points");
-            painter.add(egui::Shape::line(points, stroke));
-            painter.line_segment([tip, tip + vec2(0.5, -4.0)], stroke);
-            painter.line_segment([tip, tip + vec2(4.0, 0.5)], stroke);
-        }
-        ToolbarIcon::FolderPlus => {
-            paint_folder_icon(painter, center + vec2(-1.5, 0.5), color, 0.95);
-            let plus = center + vec2(6.5, 5.0);
-            painter.circle_filled(plus, 4.6, theme::sidebar_bg());
-            painter.line_segment([plus - vec2(3.0, 0.0), plus + vec2(3.0, 0.0)], stroke);
-            painter.line_segment([plus - vec2(0.0, 3.0), plus + vec2(0.0, 3.0)], stroke);
-        }
-        ToolbarIcon::OpenFile => {
-            let page = Rect::from_center_size(center + vec2(-1.5, 0.0), vec2(11.0, 14.0));
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    page.left_top(),
-                    page.right_top() - vec2(3.5, 0.0),
-                    page.right_top() + vec2(0.0, 3.5),
-                    page.right_bottom(),
-                    page.left_bottom(),
-                ],
-                stroke,
-            ));
-            let arrow = center + vec2(6.0, 2.0);
-            painter.circle_filled(arrow, 4.8, theme::sidebar_bg());
-            painter.line_segment([arrow + vec2(0.0, 3.5), arrow - vec2(0.0, 3.5)], stroke);
-            painter.line_segment([arrow - vec2(0.0, 3.5), arrow + vec2(-2.8, -0.8)], stroke);
-            painter.line_segment([arrow - vec2(0.0, 3.5), arrow + vec2(2.8, -0.8)], stroke);
-        }
-        ToolbarIcon::Undo | ToolbarIcon::Redo => {
-            let flip = if matches!(icon, ToolbarIcon::Undo) {
-                1.0
-            } else {
-                -1.0
-            };
-            let u_turn = vec![
-                center + vec2(-6.7 * flip, -2.8),
-                center + vec2(-2.0 * flip, -2.8),
-                center + vec2(3.0 * flip, -2.8),
-                center + vec2(6.0 * flip, 0.0),
-                center + vec2(5.6 * flip, 3.9),
-                center + vec2(2.2 * flip, 6.0),
-                center + vec2(-1.5 * flip, 5.4),
-            ];
-            painter.add(egui::Shape::line(u_turn, Stroke::new(1.7, color)));
-            let arrow_tip = center + vec2(-7.0 * flip, -2.8);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    arrow_tip,
-                    arrow_tip + vec2(4.2 * flip, -3.6),
-                    arrow_tip + vec2(4.2 * flip, 3.6),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        ToolbarIcon::Save => {
-            let body = Rect::from_center_size(center, vec2(14.0, 14.0));
-            painter.rect_stroke(body, 1.0, stroke, StrokeKind::Inside);
-            painter.rect_stroke(
-                Rect::from_min_max(
-                    body.left_top() + vec2(3.0, 0.0),
-                    body.right_top() + vec2(-2.0, 5.0),
-                ),
-                0.0,
-                stroke,
-                StrokeKind::Inside,
-            );
-            painter.rect_stroke(
-                Rect::from_min_max(
-                    body.left_bottom() + vec2(3.0, -6.0),
-                    body.right_bottom() + vec2(-3.0, -2.0),
-                ),
-                0.0,
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
-        ToolbarIcon::Settings => {
-            // A continuous toothed cog reads as Settings at small sizes more
-            // clearly than the previous sunburst of disconnected lines.
-            let teeth = (0..16)
-                .map(|step| {
-                    let angle = step as f32 / 16.0 * std::f32::consts::TAU;
-                    let radius = if step % 2 == 0 { 8.0 } else { 6.35 };
-                    center + vec2(angle.cos() * radius, angle.sin() * radius)
-                })
-                .collect::<Vec<_>>();
-            painter.add(egui::Shape::convex_polygon(teeth, color, Stroke::NONE));
-            painter.circle_filled(center, 4.35, theme::panel_bg());
-            painter.circle_stroke(center, 4.35, Stroke::new(1.05, color));
-            painter.circle_filled(center, 1.5, color);
-        }
-        ToolbarIcon::Attach => {
-            // Paperclip: two nested open curves, drawn as lines so it remains
-            // clear at the small composer-control size.
-            painter.line_segment(
-                [center + vec2(2.0, -7.0), center + vec2(-4.0, -1.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + vec2(-4.0, -1.0), center + vec2(-4.0, 4.0)],
-                stroke,
-            );
-            painter.line_segment([center + vec2(-4.0, 4.0), center + vec2(-1.3, 6.7)], stroke);
-            painter.line_segment([center + vec2(-1.3, 6.7), center + vec2(2.0, 6.7)], stroke);
-            painter.line_segment([center + vec2(2.0, 6.7), center + vec2(6.0, 2.7)], stroke);
-            painter.line_segment([center + vec2(6.0, 2.7), center + vec2(6.0, -4.2)], stroke);
-            painter.line_segment([center + vec2(6.0, -4.2), center + vec2(3.3, -6.8)], stroke);
-            painter.line_segment([center + vec2(3.3, -6.8), center + vec2(0.0, -6.8)], stroke);
-            painter.line_segment(
-                [center + vec2(0.0, -6.8), center + vec2(-2.0, -4.8)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + vec2(-2.0, -4.8), center + vec2(-2.0, 2.8)],
-                stroke,
-            );
-        }
-        ToolbarIcon::Capture => {
-            let corner = 5.8;
-            for (x, y, sx, sy) in [
-                (-corner, -corner, 1.0, 1.0),
-                (corner, -corner, -1.0, 1.0),
-                (-corner, corner, 1.0, -1.0),
-                (corner, corner, -1.0, -1.0),
-            ] {
-                let start = center + vec2(x, y + 4.0 * sy);
-                let elbow = center + vec2(x, y);
-                let end = center + vec2(x + 4.0 * sx, y);
-                painter.line_segment([start, elbow], stroke);
-                painter.line_segment([elbow, end], stroke);
-            }
-        }
-        ToolbarIcon::Send => {
-            let plane = vec![
-                center + vec2(-7.0, -5.5),
-                center + vec2(7.5, 0.0),
-                center + vec2(-7.0, 5.5),
-                center + vec2(-3.8, 0.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(plane, color, Stroke::NONE));
-            painter.line_segment(
-                [center + vec2(-3.8, 0.0), center + vec2(1.0, 0.0)],
-                Stroke::new(1.0, theme::panel_bg()),
-            );
-        }
-        ToolbarIcon::NewChat => {
-            let bubble = Rect::from_center_size(center + vec2(-1.5, -1.0), vec2(13.0, 10.0));
-            painter.rect_stroke(bubble, 3.0, stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    bubble.left_bottom() + vec2(3.5, 0.0),
-                    bubble.left_bottom() + vec2(1.5, 3.0),
-                ],
-                stroke,
-            );
-            painter.line_segment([center + vec2(4.0, 3.5), center + vec2(8.0, 3.5)], stroke);
-            painter.line_segment([center + vec2(6.0, 1.5), center + vec2(6.0, 5.5)], stroke);
-        }
-        ToolbarIcon::Confirm => {
-            painter.line_segment(
-                [center + vec2(-6.0, 0.0), center + vec2(-1.8, 4.3)],
-                Stroke::new(1.8, color),
-            );
-            painter.line_segment(
-                [center + vec2(-1.8, 4.3), center + vec2(6.2, -5.2)],
-                Stroke::new(1.8, color),
-            );
-        }
-        ToolbarIcon::Copy => {
-            painter.rect_stroke(
-                Rect::from_center_size(center + vec2(2.0, 1.5), vec2(9.0, 10.0)),
-                1.5,
-                Stroke::new(1.2, color),
-                StrokeKind::Inside,
-            );
-            painter.line_segment(
-                [center + vec2(-4.5, -5.5), center + vec2(2.5, -5.5)],
-                Stroke::new(1.2, color),
-            );
-            painter.line_segment(
-                [center + vec2(-4.5, -5.5), center + vec2(-4.5, 3.5)],
-                Stroke::new(1.2, color),
-            );
-        }
-        ToolbarIcon::Sidebar => {
-            let frame = Rect::from_center_size(center, vec2(16.0, 13.0));
-            painter.rect_stroke(frame, 2.0, stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    pos2(frame.left() + 5.5, frame.top()),
-                    pos2(frame.left() + 5.5, frame.bottom()),
-                ],
-                stroke,
-            );
-        }
-        ToolbarIcon::Search => {
-            painter.circle_stroke(center + vec2(-1.5, -1.5), 5.0, stroke);
-            painter.line_segment([center + vec2(2.2, 2.2), center + vec2(6.5, 6.5)], stroke);
-        }
-        ToolbarIcon::Chat => {
-            let bubble = Rect::from_center_size(center - vec2(0.0, 1.0), vec2(15.0, 11.0));
-            painter.rect_stroke(bubble, 3.5, stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    bubble.left_bottom() + vec2(4.0, 0.0),
-                    bubble.left_bottom() + vec2(2.0, 3.5),
-                ],
-                stroke,
-            );
-            for x in [-3.5, 0.0, 3.5] {
-                painter.circle_filled(center + vec2(x, -1.0), 0.9, color);
-            }
-        }
-        ToolbarIcon::More => {
-            for x in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(center + vec2(x, 0.0), 1.3, color);
-            }
-        }
-        ToolbarIcon::Plus | ToolbarIcon::ZoomIn => {
-            painter.line_segment([center + vec2(-5.5, 0.0), center + vec2(5.5, 0.0)], stroke);
-            painter.line_segment([center + vec2(0.0, -5.5), center + vec2(0.0, 5.5)], stroke);
-        }
-        ToolbarIcon::ZoomOut => {
-            painter.line_segment([center + vec2(-5.5, 0.0), center + vec2(5.5, 0.0)], stroke);
-        }
-        ToolbarIcon::FitWidth => {
-            let page = Rect::from_center_size(center, vec2(16.0, 12.0));
-            painter.rect_stroke(page, 1.5, stroke, StrokeKind::Inside);
-            for (tip, dir) in [(page.left() + 3.0, 1.0), (page.right() - 3.0, -1.0)] {
-                painter.line_segment([pos2(tip, center.y), pos2(center.x, center.y)], stroke);
-                painter.line_segment(
-                    [pos2(tip, center.y), pos2(tip + 2.5 * dir, center.y - 2.5)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [pos2(tip, center.y), pos2(tip + 2.5 * dir, center.y + 2.5)],
-                    stroke,
-                );
-            }
-        }
-        ToolbarIcon::DeleteChat => {
-            let body = Rect::from_center_size(center + vec2(0.0, 2.0), vec2(10.0, 11.0));
-            painter.rect_stroke(body, 1.5, stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [center + vec2(-6.0, -5.0), center + vec2(6.0, -5.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + vec2(-2.5, -7.0), center + vec2(2.5, -7.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + vec2(-2.0, -1.0), center + vec2(-2.0, 5.0)],
-                Stroke::new(1.0, color),
-            );
-            painter.line_segment(
-                [center + vec2(2.0, -1.0), center + vec2(2.0, 5.0)],
-                Stroke::new(1.0, color),
-            );
-        }
-        ToolbarIcon::Rename => {
-            let tip = center + vec2(-5.7, 5.7);
-            let end = center + vec2(5.0, -5.0);
-            painter.line_segment([tip, end], Stroke::new(2.4, color));
-            painter.line_segment(
-                [center + vec2(-7.0, 7.0), center + vec2(-3.2, 6.2)],
-                Stroke::new(1.3, color),
-            );
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    center + vec2(4.2, -6.0),
-                    center + vec2(6.5, -3.7),
-                    center + vec2(6.8, -6.8),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        ToolbarIcon::Highlight => {
-            // Outline marker over a yellow stroke; the colour is the cue.
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    center + vec2(-6.0, 3.0),
-                    center + vec2(1.0, -4.0),
-                    center + vec2(5.0, 0.0),
-                    center + vec2(-2.0, 7.0),
-                ],
-                stroke,
-            ));
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    center + vec2(1.0, -4.0),
-                    center + vec2(3.5, -6.5),
-                    center + vec2(7.5, -2.5),
-                    center + vec2(5.0, 0.0),
-                ],
-                stroke,
-            ));
-            painter.line_segment(
-                [center + vec2(-7.5, 8.5), center + vec2(1.5, 8.5)],
-                Stroke::new(2.4, Color32::from_rgb(255, 211, 59)),
-            );
-        }
-        ToolbarIcon::Pen => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    center + vec2(-7.0, 7.0),
-                    center + vec2(-6.3, 2.1),
-                    center + vec2(2.9, -7.1),
-                    center + vec2(7.1, -2.9),
-                    center + vec2(-2.1, 6.3),
-                ],
-                stroke,
-            ));
-            painter.line_segment([center + vec2(-6.3, 2.1), center + vec2(-2.1, 6.3)], stroke);
-            painter.line_segment([center + vec2(1.5, -5.7), center + vec2(5.7, -1.5)], stroke);
-        }
-        ToolbarIcon::Eraser => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    center + vec2(-7.8, 3.1),
-                    center + vec2(2.1, -6.8),
-                    center + vec2(7.8, -1.1),
-                    center + vec2(-2.1, 8.8),
-                ],
-                stroke,
-            ));
-            painter.line_segment([center + vec2(-3.8, -0.8), center + vec2(1.8, 4.8)], stroke);
-        }
-        ToolbarIcon::Print => {
-            // Printer: paper feeding in on top, body, printed sheet below.
-            painter.add(egui::Shape::line(
-                vec![
-                    center + vec2(-4.5, -3.0),
-                    center + vec2(-4.5, -8.0),
-                    center + vec2(4.5, -8.0),
-                    center + vec2(4.5, -3.0),
-                ],
-                stroke,
-            ));
-            painter.rect_stroke(
-                Rect::from_min_max(center + vec2(-8.0, -3.0), center + vec2(8.0, 4.0)),
-                2.0,
-                stroke,
-                StrokeKind::Middle,
-            );
-            painter.rect_stroke(
-                Rect::from_min_max(center + vec2(-4.5, 1.0), center + vec2(4.5, 8.5)),
-                0.5,
-                stroke,
-                StrokeKind::Middle,
-            );
-            painter.circle_filled(center + vec2(5.5, -0.5), 1.0, color);
-        }
-        ToolbarIcon::Export => {
-            // Save a copy: arrow down into a tray.
-            painter.add(egui::Shape::line(
-                vec![
-                    center + vec2(-7.5, 2.0),
-                    center + vec2(-7.5, 7.5),
-                    center + vec2(7.5, 7.5),
-                    center + vec2(7.5, 2.0),
-                ],
-                stroke,
-            ));
-            painter.line_segment([center + vec2(0.0, -8.0), center + vec2(0.0, 3.0)], stroke);
-            painter.line_segment([center + vec2(0.0, 3.0), center + vec2(-3.8, -0.8)], stroke);
-            painter.line_segment([center + vec2(0.0, 3.0), center + vec2(3.8, -0.8)], stroke);
-        }
-        ToolbarIcon::Reader => {
-            // Open book.
-            for side in [-1.0_f32, 1.0] {
-                painter.add(egui::Shape::line(
-                    vec![
-                        center + vec2(0.0, -5.0),
-                        center + vec2(7.5 * side, -7.0),
-                        center + vec2(7.5 * side, 6.0),
-                        center + vec2(0.0, 8.0),
-                    ],
-                    stroke,
-                ));
-            }
-            painter.line_segment([center + vec2(0.0, -5.0), center + vec2(0.0, 8.0)], stroke);
-        }
-        ToolbarIcon::Present => {
-            // Screen with a play mark.
-            let screen = Rect::from_center_size(center + vec2(0.0, -1.5), vec2(17.0, 12.0));
-            painter.rect_stroke(screen, 1.5, stroke, StrokeKind::Middle);
-            painter.line_segment([center + vec2(-3.5, 7.5), center + vec2(3.5, 7.5)], stroke);
-            painter.line_segment([center + vec2(0.0, 4.5), center + vec2(0.0, 7.5)], stroke);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    screen.center() + vec2(-2.0, -3.0),
-                    screen.center() + vec2(3.5, 0.0),
-                    screen.center() + vec2(-2.0, 3.0),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        ToolbarIcon::Folder => {
-            let body = Rect::from_min_max(center + vec2(-8.0, -3.0), center + vec2(8.0, 6.0));
-            painter.rect_stroke(body, 2.0, stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [center + vec2(-7.0, -3.0), center + vec2(-4.0, -6.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + vec2(-4.0, -6.0), center + vec2(1.0, -6.0)],
-                stroke,
-            );
-            painter.line_segment([center + vec2(1.0, -6.0), center + vec2(3.0, -3.0)], stroke);
-        }
-        ToolbarIcon::CollapseUp => {
-            painter.line_segment([center + vec2(-5.0, 2.5), center + vec2(0.0, -2.5)], stroke);
-            painter.line_segment([center + vec2(0.0, -2.5), center + vec2(5.0, 2.5)], stroke);
-        }
-        ToolbarIcon::Close => {
-            painter.line_segment([center + vec2(-4.5, -4.5), center + vec2(4.5, 4.5)], stroke);
-            painter.line_segment([center + vec2(4.5, -4.5), center + vec2(-4.5, 4.5)], stroke);
-        }
+    paint_toolbar_icon_scaled(painter, center, icon, color, 1.0);
+}
+
+/// An interface icon sized with its button, so it scales with the toolbar.
+fn paint_toolbar_icon_scaled(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    icon: ToolbarIcon,
+    color: Color32,
+    scale: f32,
+) {
+    let glyph = match icon {
+        ToolbarIcon::Highlight => icon::HIGHLIGHTER,
+        ToolbarIcon::Pen => icon::PEN_NIB,
+        ToolbarIcon::Eraser => icon::ERASER,
+        ToolbarIcon::Comment => icon::CHAT_TEXT,
+        ToolbarIcon::Ocr => icon::SCAN,
+        ToolbarIcon::Math => icon::FUNCTION,
+        ToolbarIcon::Undo => icon::UNDO,
+        ToolbarIcon::Redo => icon::REDO,
+        ToolbarIcon::Print => icon::PRINTER,
+        ToolbarIcon::Export => icon::DOWNLOAD,
+        ToolbarIcon::Save => icon::FLOPPY_DISK,
+        ToolbarIcon::Folder => icon::FOLDER,
+        ToolbarIcon::CollapseUp | ToolbarIcon::ChevronUp => icon::CARET_UP,
+        ToolbarIcon::ChevronDown => icon::CARET_DOWN,
+        ToolbarIcon::Settings => icon::GEAR,
+        ToolbarIcon::Attach => icon::PAPERCLIP,
+        ToolbarIcon::Capture => icon::SELECTION,
+        ToolbarIcon::Send => icon::SEND,
+        ToolbarIcon::NewChat => icon::NOTE_PENCIL,
+        ToolbarIcon::DeleteChat => icon::TRASH,
+        ToolbarIcon::Rename => icon::PENCIL_SIMPLE,
+        ToolbarIcon::Confirm => icon::CHECK,
+        ToolbarIcon::Copy => icon::COPY,
+        ToolbarIcon::Close => icon::X,
+        ToolbarIcon::Sidebar => icon::SIDEBAR,
+        ToolbarIcon::Search => icon::SEARCH,
+        ToolbarIcon::Chat => icon::CHAT,
+        ToolbarIcon::More => icon::DOTS,
+        ToolbarIcon::Plus | ToolbarIcon::ZoomIn => icon::PLUS,
+        ToolbarIcon::ZoomOut => icon::MINUS,
+    };
+    let size = match icon {
+        ToolbarIcon::Close | ToolbarIcon::Copy | ToolbarIcon::Confirm => 15.0,
+        _ => 18.0,
+    } * scale;
+    paint_icon_glyph(painter, center, glyph, size, color);
+    if matches!(icon, ToolbarIcon::Highlight) {
+        // The highlighter keeps a stroke of ink as its colour cue.
+        painter.line_segment(
+            [
+                center + vec2(-7.0, 10.0) * scale,
+                center + vec2(7.0, 10.0) * scale,
+            ],
+            Stroke::new(2.0, Color32::from_rgb(255, 211, 59)),
+        );
     }
 }
 
@@ -11562,8 +11715,7 @@ fn annotation_context_menu(
                 };
                 ui.label(
                     RichText::new(kind)
-                        .size(10.5)
-                        .strong()
+                        .font(semibold(10.5))
                         .color(theme::muted()),
                 );
                 ui.add_space(3.0);
@@ -12186,6 +12338,30 @@ mod tests {
     }
 
     #[test]
+    fn focused_search_hit_is_the_requested_occurrence() {
+        // "ab ab ab", each glyph 10 units wide on one line.
+        let glyphs: Vec<TextGlyph> = "ab ab ab"
+            .chars()
+            .enumerate()
+            .map(|(index, character)| TextGlyph {
+                text: character.to_string(),
+                bounds: Some([index as f32 * 10.0, 0.0, index as f32 * 10.0 + 10.0, 10.0]),
+            })
+            .collect();
+        egui::__run_test_ui(|ui| {
+            let page = Rect::from_min_size(pos2(0.0, 0.0), vec2(80.0, 10.0));
+            let rects: Vec<Rect> = (0..3)
+                .map(|focus| {
+                    paint_search_hits(ui.painter(), &glyphs, "ab", page, [80.0, 10.0], Some(focus))
+                        .expect("focused match")
+                })
+                .collect();
+            assert!(rects[0].left() < rects[1].left());
+            assert!(rects[1].left() < rects[2].left());
+        });
+    }
+
+    #[test]
     fn boxed_answers_are_unwrapped_for_the_tinted_card() {
         assert_eq!(strip_boxed("x^2"), None);
         assert_eq!(
@@ -12535,7 +12711,7 @@ mod tests {
             100
         );
         assert_eq!(
-            normalized_scale_percent(1.0, DEFAULT_SIDEBAR_SCALE_RATIO),
+            normalized_scale_percent(0.9, DEFAULT_SIDEBAR_SCALE_RATIO),
             100
         );
     }

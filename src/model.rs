@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 
 pub const DEFAULT_UI_SCALE: f32 = 1.6;
 pub const DEFAULT_CHROME_SCALE_RATIO: f32 = 0.9;
-pub const DEFAULT_SIDEBAR_SCALE_RATIO: f32 = 1.0;
+pub const DEFAULT_SIDEBAR_SCALE_RATIO: f32 = 0.9;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppState {
@@ -50,6 +50,9 @@ pub struct AppState {
     /// Light, dark, or following the desktop.
     #[serde(default)]
     pub theme: ThemeChoice,
+    /// User-made tab groups. Empty until the user creates one.
+    #[serde(default)]
+    pub tab_groups: Vec<TabGroup>,
     /// Where the open file's folder path is shown.
     #[serde(default)]
     pub path_bar: PathBarStyle,
@@ -100,6 +103,17 @@ pub enum ThemeChoice {
     Light,
     Dark,
     System,
+}
+
+/// A named set of open tabs, for example one exam's PDFs. Only active
+/// groups show their tabs; any number can be active at once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TabGroup {
+    pub id: u64,
+    pub name: String,
+    pub color: usize,
+    pub active: bool,
+    pub members: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -284,6 +298,70 @@ impl AppState {
         }
     }
 
+    pub fn tab_group_of(&self, path: &Path) -> Option<&TabGroup> {
+        self.tab_groups
+            .iter()
+            .find(|group| group.members.iter().any(|member| member == path))
+    }
+
+    /// Ungrouped tabs always show; grouped ones only while their group is active.
+    pub fn tab_visible(&self, path: &Path) -> bool {
+        self.tab_group_of(path).is_none_or(|group| group.active)
+    }
+
+    /// Open tabs in strip order: each active group's tabs together, then
+    /// ungrouped tabs, each in the order they were opened.
+    pub fn visible_tabs(&self) -> Vec<PathBuf> {
+        let mut tabs = Vec::new();
+        for group in self.tab_groups.iter().filter(|group| group.active) {
+            tabs.extend(
+                self.open_documents
+                    .iter()
+                    .filter(|path| group.members.contains(path))
+                    .cloned(),
+            );
+        }
+        tabs.extend(
+            self.open_documents
+                .iter()
+                .filter(|path| self.tab_group_of(path).is_none())
+                .cloned(),
+        );
+        tabs
+    }
+
+    /// Move a tab into a group (or out of all groups with `None`), dropping
+    /// groups left empty.
+    pub fn set_tab_group(&mut self, path: &Path, group: Option<u64>) {
+        for existing in &mut self.tab_groups {
+            existing.members.retain(|member| member != path);
+            if Some(existing.id) == group {
+                existing.members.push(path.to_path_buf());
+            }
+        }
+        self.tab_groups.retain(|group| !group.members.is_empty());
+    }
+
+    pub fn create_tab_group(&mut self, path: &Path) -> u64 {
+        let id = self
+            .tab_groups
+            .iter()
+            .map(|group| group.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let color = self.tab_groups.len();
+        self.tab_groups.push(TabGroup {
+            id,
+            name: format!("Group {id}"),
+            color,
+            active: true,
+            members: Vec::new(),
+        });
+        self.set_tab_group(path, Some(id));
+        id
+    }
+
     pub fn record_closed(&mut self, path: &Path) {
         // Reopening and closing a tab again should move it to the top rather than
         // leaving duplicate entries in the restore history.
@@ -379,6 +457,11 @@ impl AppState {
             .retain(|path| path.is_dir() && seen_folders.insert(path.clone()));
         self.annotations.retain(|path, _| path.is_file());
         self.open_documents.retain(|path| path.is_file());
+        let open = self.open_documents.clone();
+        for group in &mut self.tab_groups {
+            group.members.retain(|member| open.contains(member));
+        }
+        self.tab_groups.retain(|group| !group.members.is_empty());
         self.closed_documents.retain(|path| path.is_file());
         self.reading_positions.retain(|path, _| path.is_file());
         if self
@@ -525,6 +608,7 @@ mod tests {
         assert_eq!(state.sidebar_file_icons, SidebarFileIcons::None);
         assert_eq!(state.path_bar, PathBarStyle::Bar);
         assert_eq!(state.theme, ThemeChoice::Light);
+        assert!(state.tab_groups.is_empty());
     }
 
     #[test]
@@ -569,5 +653,25 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn tab_groups_hide_inactive_tabs_and_drop_when_empty() {
+        let mut state = AppState::default();
+        let (a, b, c) = (
+            PathBuf::from("/x/a.pdf"),
+            PathBuf::from("/x/b.pdf"),
+            PathBuf::from("/x/c.pdf"),
+        );
+        state.open_documents = vec![a.clone(), b.clone(), c.clone()];
+        let exam = state.create_tab_group(&b);
+        state.set_tab_group(&c, Some(exam));
+        assert_eq!(state.visible_tabs(), vec![b.clone(), c.clone(), a.clone()]);
+        state.tab_groups[0].active = false;
+        assert_eq!(state.visible_tabs(), vec![a.clone()]);
+        assert!(!state.tab_visible(&b));
+        state.set_tab_group(&b, None);
+        state.set_tab_group(&c, None);
+        assert!(state.tab_groups.is_empty());
     }
 }
